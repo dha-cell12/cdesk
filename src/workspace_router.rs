@@ -1000,6 +1000,129 @@ fn mark_instruction_completed_at(
     Ok(())
 }
 
+pub fn workspace_display_name(workspace: &str) -> String {
+    Path::new(workspace)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| workspace.to_string())
+}
+
+fn normalize_workspace_path_for_match(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn format_live_workspaces_summary(live: &[WorkspaceRegistration]) -> String {
+    live.iter()
+        .map(|entry| format!("{} ({})", workspace_display_name(&entry.workspace), entry.workspace))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Return all currently live registered workspace workers.
+pub fn list_live_workspaces() -> Result<Vec<WorkspaceRegistration>, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    list_live_workspaces_at(&path)
+}
+
+fn list_live_workspaces_at(path: &Path) -> Result<Vec<WorkspaceRegistration>, String> {
+    let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
+    let mut registry = load_registry(path).map_err(|error| error.to_string())?;
+    let statuses = prune_stale(&mut registry);
+    let live = registry
+        .workspaces
+        .iter()
+        .filter(|entry| statuses.get(&entry.workspace) == Some(&RegistrationStatus::Live))
+        .cloned()
+        .collect::<Vec<_>>();
+    save_registry(path, &registry).map_err(|error| error.to_string())?;
+    Ok(live)
+}
+
+/// Resolve an explicitly requested workspace by folder name (case-insensitive fallback)
+/// or full path. Never falls back to an unrelated workspace.
+pub fn resolve_workspace_by_target(target: &str) -> Result<WorkspaceRegistration, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    resolve_workspace_by_target_at(&path, target)
+}
+
+fn resolve_workspace_by_target_at(
+    path: &Path,
+    target: &str,
+) -> Result<WorkspaceRegistration, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("Workspace target must not be empty.".to_string());
+    }
+    let live = list_live_workspaces_at(path)?;
+    if live.is_empty() {
+        return Err(
+            "No live CatDesk workspace is available. Start CatDesk in the target project folder first."
+                .to_string(),
+        );
+    }
+
+    let normalized_target = normalize_workspace_path_for_match(target);
+
+    // 1. Exact full-path match (normalized slashes), then case-insensitive path match.
+    if let Some(found) = live
+        .iter()
+        .find(|entry| normalize_workspace_path_for_match(&entry.workspace) == normalized_target)
+    {
+        return Ok(found.clone());
+    }
+    let path_ci: Vec<_> = live
+        .iter()
+        .filter(|entry| {
+            normalize_workspace_path_for_match(&entry.workspace)
+                .eq_ignore_ascii_case(&normalized_target)
+        })
+        .cloned()
+        .collect();
+    if path_ci.len() == 1 {
+        return Ok(path_ci.into_iter().next().unwrap());
+    }
+
+    // 2. Folder basename match (exact first, then ASCII case-insensitive).
+    let exact_name: Vec<_> = live
+        .iter()
+        .filter(|entry| workspace_display_name(&entry.workspace) == target)
+        .cloned()
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name.into_iter().next().unwrap());
+    }
+    if exact_name.len() > 1 {
+        return Err(format!(
+            "Workspace name '{target}' is ambiguous across multiple live workspaces: {}. Pass the full workspace path instead.",
+            format_live_workspaces_summary(&exact_name)
+        ));
+    }
+
+    let ci_name: Vec<_> = live
+        .iter()
+        .filter(|entry| workspace_display_name(&entry.workspace).eq_ignore_ascii_case(target))
+        .cloned()
+        .collect();
+    if ci_name.len() == 1 {
+        return Ok(ci_name.into_iter().next().unwrap());
+    }
+    if ci_name.len() > 1 {
+        return Err(format!(
+            "Workspace name '{target}' is ambiguous across multiple live workspaces: {}. Pass the full workspace path instead.",
+            format_live_workspaces_summary(&ci_name)
+        ));
+    }
+
+    Err(format!(
+        "No live CatDesk workspace matches '{target}'. Live workspaces: {}",
+        format_live_workspaces_summary(&live)
+    ))
+}
+
 pub fn session_id_from_request(body: &Value) -> Option<&str> {
     body.get("params")
         .and_then(Value::as_object)
@@ -1852,6 +1975,72 @@ mod tests {
         let second = reserve_worker_port_at_for(&path, "/tmp/project-b", 2)
             .expect("reserve second worker port");
         assert_ne!(first, second);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolve_workspace_by_target_matches_name_path_and_rejects_ambiguous_or_missing() {
+        let path = test_registry_path("explicit-target");
+        let worker_a = MockHealthWorker::new("/tmp/group-one/ProjectAlpha");
+        let worker_b = MockHealthWorker::new("/tmp/group-two/ProjectBeta");
+        let worker_dup_1 = MockHealthWorker::new("/tmp/a/shared");
+        let worker_dup_2 = MockHealthWorker::new("/tmp/b/shared");
+        save_test_registry(
+            &path,
+            &WorkspaceRegistry {
+                workspaces: vec![
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-one/ProjectAlpha".into(),
+                        port: worker_a.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-two/ProjectBeta".into(),
+                        port: worker_b.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/a/shared".into(),
+                        port: worker_dup_1.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/b/shared".into(),
+                        port: worker_dup_2.port,
+                        pid: std::process::id(),
+                    },
+                ],
+                ..WorkspaceRegistry::default()
+            },
+        );
+
+        let live = list_live_workspaces_at(&path).expect("list live workspaces");
+        assert_eq!(live.len(), 4);
+
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "ProjectAlpha")
+                .expect("exact basename")
+                .port,
+            worker_a.port
+        );
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "projectbeta")
+                .expect("case-insensitive basename")
+                .port,
+            worker_b.port
+        );
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "/tmp/b/shared")
+                .expect("full path disambiguates")
+                .port,
+            worker_dup_2.port
+        );
+        let ambig = resolve_workspace_by_target_at(&path, "shared").unwrap_err();
+        assert!(ambig.contains("ambiguous"), "got: {ambig}");
+        let missing = resolve_workspace_by_target_at(&path, "DoesNotExist").unwrap_err();
+        assert!(missing.contains("ProjectAlpha"), "got: {missing}");
+        assert!(missing.contains("ProjectBeta"), "got: {missing}");
 
         let _ = fs::remove_file(path);
     }

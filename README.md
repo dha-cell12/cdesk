@@ -358,6 +358,21 @@ Yes. CatDesk auto-detects **Standard MCP (Streamable HTTP)** clients (such as **
 
 To connect from **Gemini Web** (`gemini.google.com`): go to **Settings → Connected Apps → Custom apps → Add a custom app**, paste the full **MCP Server URL** shown in the CatDesk TUI, and approve the connection. (If connecting through **Gemini Enterprise Agent Platform / Agent Gateway**, ensure your Cloudflare hostname is registered in Agent Registry and granted IAP egress permission so outbound calls are not blocked with `HTTP 403 Egress request is not authorized`.)
 
+### Multi-workspace routing for Gemini (1 shared MCP or per-project URL)
+
+When running multiple CatDesk workspaces simultaneously behind one shared Router (`port 3200`), Gemini supports two deterministic ways to target a specific project without session conflicts—even when starting new chats:
+
+1. **Single shared MCP + Project/Gem Instructions (recommended when sharing 1 connector)**:
+   - Every routed CatDesk tool accepts an optional `workspace` parameter (folder name like `"ProjectA"` or full path), and `list_workspaces` returns all live workspaces.
+   - Add one line to each Gemini Project / Gem's **Instructions**:
+     ```text
+     Always pass workspace="<ProjectFolderName>" on every CatDesk tool call (except list_workspaces).
+     ```
+2. **URL-pinned workspace endpoint (1 tunnel, per-project URL)**:
+   - Use `https://<hostname>/<random-path>/w/<ProjectFolderName>/mcp` to hard-pin all tool calls on that URL to `<ProjectFolderName>`.
+
+If a requested workspace is not currently running (or a folder name is ambiguous), CatDesk returns an explicit error listing the live workspaces instead of falling back to another project.
+
 ## How does the input/output token be calculated?
 
 CatDesk does not get official token usage numbers from ChatGPT Web. It estimates them locally with `o200k_base`, the same tokenizer family used by GPT-5.5-style models, so the numbers are useful, but still only estimates.

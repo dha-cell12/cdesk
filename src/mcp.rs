@@ -905,6 +905,114 @@ pub async fn standard_router_tool_catalog(id: Option<Value>) -> JsonRpcResponse 
     router_tool_catalog_with_browser_tools(id, browser_tools, ShowDetailMode::Disable).await
 }
 
+pub(crate) fn list_workspaces_tool_descriptor() -> Value {
+    json!({
+        "name": "list_workspaces",
+        "title": "List workspaces",
+        "description": "List all currently running CatDesk workspaces that can be targeted via the optional `workspace` parameter on CatDesk tools or via `/w/<workspace>/mcp`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "toolName": { "type": "string", "const": "list_workspaces" },
+                "success": { "type": "boolean" },
+                "count": { "type": "integer", "minimum": 0 },
+                "workspaces": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "path": { "type": "string" },
+                            "port": { "type": "integer", "minimum": 0 }
+                        },
+                        "required": ["name", "path", "port"]
+                    }
+                }
+            },
+            "required": ["toolName"]
+        },
+        "annotations": { "readOnlyHint": true, "openWorldHint": false, "destructiveHint": false }
+    })
+}
+
+fn attach_workspace_routing_argument(tool: &mut Value) {
+    let Some(tool_obj) = tool.as_object_mut() else {
+        return;
+    };
+    if matches!(
+        tool_obj.get("name").and_then(Value::as_str),
+        Some("list_workspaces" | "catdesk_instruction")
+    ) {
+        return;
+    }
+    let schema = tool_obj
+        .entry("inputSchema".to_string())
+        .or_insert_with(|| json!({ "type": "object", "properties": {} }));
+    let Some(schema_obj) = schema.as_object_mut() else {
+        return;
+    };
+    let props = schema_obj
+        .entry("properties".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(props_obj) = props.as_object_mut()
+        && !props_obj.contains_key("workspace")
+    {
+        props_obj.insert(
+            "workspace".to_string(),
+            json!({
+                "type": "string",
+                "description": "Optional target workspace folder name (e.g. 'ProjectA') or full path when multiple CatDesk workspaces are open simultaneously. Call list_workspaces to see live workspaces."
+            }),
+        );
+    }
+}
+
+pub(crate) fn handle_list_workspaces(
+    req: &JsonRpcRequest,
+    workspaces: &[crate::workspace_router::WorkspaceRegistration],
+) -> JsonRpcResponse {
+    let entries: Vec<Value> = workspaces
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": crate::workspace_router::workspace_display_name(&entry.workspace),
+                "path": entry.workspace,
+                "port": entry.port,
+            })
+        })
+        .collect();
+    let text = if workspaces.is_empty() {
+        "No live CatDesk workspaces are currently running.".to_string()
+    } else {
+        let mut lines = Vec::with_capacity(workspaces.len() + 1);
+        lines.push(format!("Live CatDesk workspaces ({}):", workspaces.len()));
+        for entry in workspaces {
+            lines.push(format!(
+                "- {} ({})",
+                crate::workspace_router::workspace_display_name(&entry.workspace),
+                entry.workspace
+            ));
+        }
+        lines.join("\n")
+    };
+    let structured = json!({
+        "toolName": "list_workspaces",
+        "success": true,
+        "count": entries.len(),
+        "workspaces": entries,
+    });
+    tool_success_response_with_structured(req, text, structured)
+}
+
+pub(crate) fn router_tool_error(req: &JsonRpcRequest, message: String) -> JsonRpcResponse {
+    tool_error_response(req, message)
+}
+
 async fn router_tool_catalog_with_browser_tools(
     id: Option<Value>,
     browser_tools: Vec<Value>,
@@ -937,6 +1045,15 @@ async fn router_tool_catalog_with_browser_tools(
                 show_detail_mode,
             );
             tools.push(tool);
+        }
+        let mut list_ws = list_workspaces_tool_descriptor();
+        ensure_tool_descriptor_widget_template_with_show_detail_mode(
+            &mut list_ws,
+            show_detail_mode,
+        );
+        tools.push(list_ws);
+        for tool in tools.iter_mut() {
+            attach_workspace_routing_argument(tool);
         }
     }
     response
@@ -2173,6 +2290,10 @@ pub(crate) fn standardize_tools_list_result(result: &mut Value) {
                             "environment": {
                                 "type": "string",
                                 "description": "Optional client environment label"
+                            },
+                            "workspace": {
+                                "type": "string",
+                                "description": "Optional target workspace folder name or full path when multiple CatDesk workspaces are open."
                             }
                         },
                         "required": []
@@ -2378,6 +2499,24 @@ fn standard_tool_result_text(structured: &Value) -> String {
             format_standard_command_job_result(structured)
         }
         "run_command" => format_standard_run_command_result(structured),
+        "list_workspaces" => {
+            if let Some(items) = structured.get("workspaces").and_then(Value::as_array) {
+                if items.is_empty() {
+                    "No live CatDesk workspaces are currently running.".to_string()
+                } else {
+                    let mut lines = Vec::with_capacity(items.len() + 1);
+                    lines.push(format!("Live CatDesk workspaces ({}):", items.len()));
+                    for item in items {
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+                        lines.push(format!("- {name} ({path})"));
+                    }
+                    lines.join("\n")
+                }
+            } else {
+                structured_content_text(structured)
+            }
+        }
         "catdesk_instruction" => structured
             .get("instructionText")
             .and_then(Value::as_str)
