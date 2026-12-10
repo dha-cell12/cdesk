@@ -532,6 +532,7 @@ fn modern_request_name(body: &Value) -> Result<Option<&str>, &'static str> {
 }
 
 const STANDARD_MCP_DEFAULT_SESSION_ID: &str = "standard-mcp-default";
+const INTERNAL_BYPASS_INSTRUCTION_GATE_HEADER: &str = "x-catdesk-bypass-instruction-gate";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McpProtocolMode {
@@ -4048,8 +4049,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_router_rejects_tool_calls_without_openai_session() {
-        let config_root = unique_temp_path("catdesk-router-session-required");
+    async fn workspace_router_falls_back_to_default_session_without_openai_session() {
+        let _routing_guard = WORKSPACE_ROUTING_TEST_MUTEX.lock().await;
+        let config_root = unique_temp_path("catdesk-router-session-fallback");
         std::fs::create_dir_all(&config_root).expect("create config root");
         let mut app = AppState::new_for_test(
             8787,
@@ -4069,7 +4071,7 @@ mod tests {
         };
         let request = json!({
             "jsonrpc": "2.0",
-            "id": "session-required",
+            "id": "session-fallback",
             "method": "tools/call",
             "params": {"name": "run_command", "arguments": {"command": "pwd"}}
         });
@@ -4077,8 +4079,10 @@ mod tests {
         let response =
             route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None, McpProtocolMode::Modern)
                 .await
-                .expect("router should reject sessionless call");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                .expect("router should attempt routing with fallback session");
+        // Without a live worker registered, fallback routing reaches WorkspaceRoutingError (409),
+        // rather than failing early with WorkspaceSessionRequired (400).
+        assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read error response");
@@ -4087,7 +4091,7 @@ mod tests {
                 .expect("parse error response")
                 .pointer("/error/message")
                 .and_then(Value::as_str),
-            Some("WorkspaceSessionRequired")
+            Some("WorkspaceRoutingError")
         );
         let _ = std::fs::remove_dir_all(config_root);
     }
@@ -4775,23 +4779,8 @@ async fn route_workspace_tool_call(
                 .unwrap(),
         );
     }
-    let session_id = match protocol_mode {
-        McpProtocolMode::Modern => {
-            let Some(session_id) = workspace_router::session_id_from_request(body) else {
-                return Some(modern_jsonrpc_error_response(
-                    StatusCode::BAD_REQUEST,
-                    body.get("id"),
-                    -32042,
-                    "WorkspaceSessionRequired",
-                    Some(json!({
-                        "message": "The shared CatDesk router requires params._meta.openai/session to route tools/call requests to a workspace worker."
-                    })),
-                ));
-            };
-            session_id
-        }
-        McpProtocolMode::Standard => standard_session_id(body, headers),
-    };
+    let has_openai_session = workspace_router::session_id_from_request(body).is_some();
+    let session_id = standard_session_id(body, headers);
 
     let session_owned = session_id.to_string();
     let resolved = match tokio::task::spawn_blocking(move || {
@@ -4826,7 +4815,7 @@ async fn route_workspace_tool_call(
     }
     let is_instruction =
         body.pointer("/params/name").and_then(Value::as_str) == Some("catdesk_instruction");
-    if protocol_mode == McpProtocolMode::Modern && !is_instruction && !binding.instruction_completed {
+    if protocol_mode == McpProtocolMode::Modern && has_openai_session && !is_instruction && !binding.instruction_completed {
         let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
             Ok(req) => req,
             Err(err) => {
@@ -4865,13 +4854,21 @@ async fn route_workspace_tool_call(
         .body(body_bytes.to_vec());
 
     let forward_headers: &[&str] = match protocol_mode {
-        McpProtocolMode::Modern => &["mcp-protocol-version", "mcp-method", "mcp-name"],
+        McpProtocolMode::Modern => &[
+            "mcp-protocol-version",
+            "mcp-method",
+            "mcp-name",
+            "mcp-session-id",
+        ],
         McpProtocolMode::Standard => &["mcp-protocol-version", "mcp-session-id"],
     };
     for &name in forward_headers {
         if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
             request = request.header(name, value);
         }
+    }
+    if protocol_mode == McpProtocolMode::Standard || !has_openai_session {
+        request = request.header(INTERNAL_BYPASS_INSTRUCTION_GATE_HEADER, "1");
     }
 
     let response = match request.send().await {
@@ -5125,6 +5122,7 @@ async fn post_mcp_inner(
         mcp_path,
         partner_binagotchy_seed,
         app_show_detail_mode,
+        is_workspace_worker,
     ) = {
         let app = s.app.lock().await;
         (
@@ -5139,6 +5137,7 @@ async fn post_mcp_inner(
             app.mcp_path(),
             app.partner_binagotchy_seed.clone(),
             app.show_detail_mode,
+            app.workspace_worker,
         )
     };
 
@@ -5157,7 +5156,14 @@ async fn post_mcp_inner(
         return response;
     }
 
+    let bypass_instruction_gate = is_workspace_worker
+        && headers
+            .get(INTERNAL_BYPASS_INSTRUCTION_GATE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some("1");
+    let has_openai_session = workspace_router::session_id_from_request(&body).is_some();
     let selection = (protocol_mode == McpProtocolMode::Modern
+        && !bypass_instruction_gate
         && req.method == "tools/call"
         && req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
     .then(|| instruction_model::parse(req.params.get("arguments")))
@@ -5205,6 +5211,7 @@ async fn post_mcp_inner(
         Ok(None) => None,
     };
     let instruction_completed = protocol_mode == McpProtocolMode::Standard
+        || bypass_instruction_gate
         || s.instruction_gate.completed.load(Ordering::Acquire);
     let response = if let Some(message) = model_message {
         Some(mcp::catdesk_instruction_model_error(&req, message))
@@ -5281,7 +5288,12 @@ async fn post_mcp_inner(
         }
         if let Some(result) = resp.result.as_mut() {
             match protocol_mode {
-                McpProtocolMode::Modern => mcp::decorate_modern_result(&req.method, result),
+                McpProtocolMode::Modern => {
+                    if req.method == "tools/call" && !has_openai_session {
+                        mcp::ensure_tool_result_text_content(result);
+                    }
+                    mcp::decorate_modern_result(&req.method, result);
+                }
                 McpProtocolMode::Standard => match req.method.as_str() {
                     "tools/list" => mcp::standardize_tools_list_result(result),
                     "tools/call" => mcp::standardize_tool_result(result),

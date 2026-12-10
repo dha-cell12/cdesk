@@ -23,7 +23,11 @@ impl DevtoolsBridge {
     pub async fn start(
         selected_browser: Option<&DetectedBrowser>,
     ) -> Result<Arc<Mutex<Self>>, String> {
-        let mut command = Command::new("npx");
+        #[cfg(windows)]
+        let npx_bin = "npx.cmd";
+        #[cfg(not(windows))]
+        let npx_bin = "npx";
+        let mut command = Command::new(npx_bin);
         command.args(["-y", "chrome-devtools-mcp@latest"]);
 
         if let Some(browser) = selected_browser {

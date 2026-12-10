@@ -894,7 +894,7 @@ pub async fn router_tool_catalog(
     id: Option<Value>,
     show_detail_mode: ShowDetailMode,
 ) -> Result<JsonRpcResponse, String> {
-    let browser_tools = router_devtools_tools().await?;
+    let browser_tools = router_devtools_tools().await.unwrap_or_default();
     Ok(router_tool_catalog_with_browser_tools(id, browser_tools, show_detail_mode).await)
 }
 
@@ -2412,7 +2412,10 @@ fn standard_tool_result_text(structured: &Value) -> String {
 /// Convert a CatDesk tool result into standard MCP text-content form for
 /// clients such as Gemini that read `result.content[]` rather than ChatGPT
 /// `structuredContent` widgets.
-pub(crate) fn standardize_tool_result(result: &mut Value) {
+/// Populate `result.content[]` with readable text from `structuredContent`
+/// when `content` is empty, while keeping `structuredContent` intact for
+/// Modern MCP 2026-07-28 clients that read either field.
+pub(crate) fn ensure_tool_result_text_content(result: &mut Value) {
     let Some(obj) = result.as_object_mut() else {
         return;
     };
@@ -2431,6 +2434,13 @@ pub(crate) fn standardize_tool_result(result: &mut Value) {
             json!([{ "type": "text", "text": text }]),
         );
     }
+}
+
+pub(crate) fn standardize_tool_result(result: &mut Value) {
+    ensure_tool_result_text_content(result);
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
     obj.remove("structuredContent");
     obj.remove("_meta");
 }
