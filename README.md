@@ -347,11 +347,31 @@ There doesn't seem to be any obvious pattern for when the connector triggers `Co
 
 Looks like it was a bug, and they fixed it 🥳.
 
-## Can CatDesk be used in other apps?
+## Can CatDesk be used in other apps (including Gemini)?
 
-Yes, in theory. CatDesk may also work with other apps that support custom remote MCP servers, including Claude. (We don't think anyone will use CatDesk with Claude though, since Claude Chat mode and Claude Code share the same usage limits.)
+Yes. CatDesk auto-detects **Standard MCP (Streamable HTTP)** clients (such as **Gemini Web** Custom Apps and other standard MCP clients) alongside ChatGPT Web's `2026-07-28` Modern MCP flow on the same `https://<hostname>/<random-path>/mcp` URL:
 
-However, CatDesk is built specifically for ChatGPT Chat and its Custom Connector (They renamed it to _Apps_, and now they renamed it again and call it _Plugins_, but to prevent confusion with _Application_, we still prefer to call it _Connector_) flow. ChatGPT Chat is the environment CatDesk is designed and tested for, so other apps may not work as smoothly.
+- Handles standard `initialize` (negotiating `2025-11-25`, `2025-06-18`, `2025-03-26`, or `2024-11-05`) and `notifications/initialized`.
+- Does not require ChatGPT-only headers (`Mcp-Method`, `Mcp-Name`, `params._meta["openai/session"]`) or the OpenAI `catdesk_instruction` prerequisite gate.
+- Routes through the shared port `3200` Router (Cloudflare Tunnel / ngrok) using `Mcp-Session-Id` or a default stateless session.
+- Emits standard text `result.content[]` output and Gemini-compatible tool schemas (without ChatGPT widget metadata).
+
+To connect from **Gemini Web** (`gemini.google.com`): go to **Settings → Connected Apps → Custom apps → Add a custom app**, paste the full **MCP Server URL** shown in the CatDesk TUI, and approve the connection. (If connecting through **Gemini Enterprise Agent Platform / Agent Gateway**, ensure your Cloudflare hostname is registered in Agent Registry and granted IAP egress permission so outbound calls are not blocked with `HTTP 403 Egress request is not authorized`.)
+
+### Multi-workspace routing for Gemini (1 shared MCP or per-project URL)
+
+When running multiple CatDesk workspaces simultaneously behind one shared Router (`port 3200`), Gemini supports two deterministic ways to target a specific project without session conflicts—even when starting new chats:
+
+1. **Single shared MCP + Project/Gem Instructions (recommended when sharing 1 connector)**:
+   - Every routed CatDesk tool accepts an optional `workspace` parameter (folder name like `"ProjectA"` or full path), and `list_workspaces` returns all live workspaces.
+   - Add one line to each Gemini Project / Gem's **Instructions**:
+     ```text
+     Always pass workspace="<ProjectFolderName>" on every CatDesk tool call (except list_workspaces).
+     ```
+2. **URL-pinned workspace endpoint (1 tunnel, per-project URL)**:
+   - Use `https://<hostname>/<random-path>/w/<ProjectFolderName>/mcp` to hard-pin all tool calls on that URL to `<ProjectFolderName>`.
+
+If a requested workspace is not currently running (or a folder name is ambiguous), CatDesk returns an explicit error listing the live workspaces instead of falling back to another project.
 
 ## How does the input/output token be calculated?
 
