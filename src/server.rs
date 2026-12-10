@@ -531,6 +531,58 @@ fn modern_request_name(body: &Value) -> Result<Option<&str>, &'static str> {
     }
 }
 
+const STANDARD_MCP_DEFAULT_SESSION_ID: &str = "standard-mcp-default";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpProtocolMode {
+    Modern,
+    Standard,
+}
+
+fn detect_mcp_protocol_mode(body: &Value, headers: &HeaderMap) -> McpProtocolMode {
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if method == "server/discover" {
+        return McpProtocolMode::Modern;
+    }
+    if headers.contains_key("mcp-method") || headers.contains_key("mcp-name") {
+        return McpProtocolMode::Modern;
+    }
+    if headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok())
+        == Some(mcp::MODERN_MCP_PROTOCOL_VERSION)
+    {
+        return McpProtocolMode::Modern;
+    }
+    if let Some(meta) = body
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("_meta"))
+        .and_then(Value::as_object)
+        && (meta.contains_key("io.modelcontextprotocol/protocolVersion")
+            || meta.contains_key("io.modelcontextprotocol/clientCapabilities")
+            || meta.contains_key("openai/session"))
+    {
+        return McpProtocolMode::Modern;
+    }
+    McpProtocolMode::Standard
+}
+
+fn standard_session_id<'a>(body: &'a Value, headers: &'a HeaderMap) -> &'a str {
+    workspace_router::session_id_from_request(body)
+        .or_else(|| {
+            headers
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or(STANDARD_MCP_DEFAULT_SESSION_ID)
+}
+
 fn validate_modern_request(body: &Value, headers: &HeaderMap) -> Result<(), Response<Body>> {
     let id = body.get("id");
     let params = body
@@ -2661,31 +2713,40 @@ mod tests {
             workspace_action_secret: new_workspace_action_secret(),
         };
 
-        let legacy_shape = post_mcp_http(
+        let standard_shape = post_mcp_http(
             State(server_state.clone()),
             HeaderMap::new(),
             raw_mcp_request_body(
                 "initialize",
                 json!({
-                    "protocolVersion": "legacy-test",
+                    "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "legacy-client", "version": "1.0.0"}
+                    "clientInfo": {"name": "gemini-client", "version": "1.0.0"}
                 }),
             ),
         )
         .await;
-        assert_eq!(legacy_shape.status(), StatusCode::BAD_REQUEST);
-        let legacy_body = to_bytes(legacy_shape.into_body(), usize::MAX)
+        assert_eq!(standard_shape.status(), StatusCode::OK);
+        assert!(
+            standard_shape.headers().contains_key("mcp-session-id"),
+            "standard MCP initialize should issue an Mcp-Session-Id header"
+        );
+        let standard_body = to_bytes(standard_shape.into_body(), usize::MAX)
             .await
-            .expect("read legacy-shaped response");
-        let legacy_json: Value =
-            serde_json::from_slice(&legacy_body).expect("parse legacy-shaped response");
+            .expect("read standard initialize response");
+        let standard_json: Value =
+            serde_json::from_slice(&standard_body).expect("parse standard initialize response");
         assert_eq!(
-            legacy_json
-                .get("error")
-                .and_then(|error| error.get("code"))
-                .and_then(Value::as_i64),
-            Some(-32602)
+            standard_json
+                .pointer("/result/protocolVersion")
+                .and_then(Value::as_str),
+            Some("2025-03-26")
+        );
+        assert_eq!(
+            standard_json
+                .pointer("/result/serverInfo/name")
+                .and_then(Value::as_str),
+            Some("catdesk")
         );
 
         let modern_shape = post_mcp_http(
@@ -4014,7 +4075,7 @@ mod tests {
         });
         let body = Bytes::from(request.to_string());
         let response =
-            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None)
+            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None, McpProtocolMode::Modern)
                 .await
                 .expect("router should reject sessionless call");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -4098,7 +4159,7 @@ mod tests {
         };
         let body = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{}}});
         let bytes = Bytes::from(body.to_string());
-        let response = route_workspace_tool_call(&state, &body, &bytes, &HeaderMap::new(), None)
+        let response = route_workspace_tool_call(&state, &body, &bytes, &HeaderMap::new(), None, McpProtocolMode::Modern)
             .await
             .expect("sessionless tools/list should be routed");
         assert_eq!(response.status(), StatusCode::OK);
@@ -4134,6 +4195,7 @@ mod tests {
             &with_session_bytes,
             &HeaderMap::new(),
             None,
+            McpProtocolMode::Modern,
         )
         .await
         .expect("tools/list with session should use global catalog");
@@ -4235,7 +4297,7 @@ mod tests {
         });
         let body = Bytes::from(request.to_string());
         let response =
-            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None)
+            route_workspace_tool_call(&server_state, &request, &body, &HeaderMap::new(), None, McpProtocolMode::Modern)
                 .await
                 .expect("tools/list should be forwarded");
         assert_eq!(response.status(), StatusCode::OK);
@@ -4408,6 +4470,235 @@ mod tests {
         let _ = std::fs::remove_dir_all(router_workspace);
         let _ = std::fs::remove_dir_all(worker_workspace);
     }
+
+    #[tokio::test]
+    async fn standard_mcp_flow_supports_gemini_without_chatgpt_headers_or_instruction_gate() {
+        let workspace_root = unique_temp_path("catdesk-standard-mcp-workspace");
+        let config_root = unique_temp_path("catdesk-standard-mcp-config");
+        let config_path = config_root.join("config.toml");
+        std::fs::create_dir_all(&workspace_root).expect("create workspace");
+        std::fs::create_dir_all(&config_root).expect("create config dir");
+        std::fs::write(workspace_root.join("hello.txt"), "hello from standard mcp\n")
+            .expect("write sample file");
+
+        let mut app = AppState::new_for_test(
+            8787,
+            workspace_root.to_string_lossy().into_owned(),
+            config_path.clone(),
+        )
+        .expect("create app state");
+        app.mode = Mode::Computer;
+        app.tool_mode = ToolMode::MultiTools;
+        let app_state = Arc::new(Mutex::new(app));
+        let (ui_tx, _ui_rx) = unbounded_channel();
+        // Start with instruction_gate NOT completed to verify Standard MCP bypasses the OpenAI gate.
+        let server_state = ServerState {
+            app: app_state,
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: ui_tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+
+        // 1. Standard MCP initialize
+        let init_resp = post_mcp_http(
+            State(server_state.clone()),
+            HeaderMap::new(),
+            raw_mcp_request_body(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "gemini-web", "version": "1.0"}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let session_id = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("Mcp-Session-Id header")
+            .to_string();
+        assert!(!session_id.is_empty());
+        let init_json: Value = serde_json::from_slice(
+            &to_bytes(init_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-06-18");
+        assert!(init_json["result"].get("resultType").is_none());
+
+        // 2. notifications/initialized -> 202 Accepted
+        let mut std_headers = HeaderMap::new();
+        std_headers.insert("mcp-protocol-version", "2025-06-18".parse().unwrap());
+        std_headers.insert("mcp-session-id", session_id.parse().unwrap());
+        let notif_resp = post_mcp_http(
+            State(server_state.clone()),
+            std_headers.clone(),
+            Bytes::from(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string()),
+        )
+        .await;
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+        // 3. tools/list -> no outputSchema, no openai/outputTemplate, flattened edit schema
+        let list_resp = post_mcp_http(
+            State(server_state.clone()),
+            std_headers.clone(),
+            raw_mcp_request_body("tools/list", json!({})),
+        )
+        .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &to_bytes(list_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert!(list_json["result"].get("resultType").is_none());
+        let tools = list_json["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            assert!(tool.get("outputSchema").is_none());
+            assert!(tool.get("_meta").is_none());
+        }
+        let edit_tool = tools.iter().find(|t| t["name"] == "edit").unwrap();
+        assert!(edit_tool.pointer("/inputSchema/properties/edits/items/oneOf").is_none());
+        assert_eq!(
+            edit_tool.pointer("/inputSchema/properties/edits/items/type"),
+            Some(&json!("object"))
+        );
+        let instr_tool = tools.iter().find(|t| t["name"] == "catdesk_instruction").unwrap();
+        assert_eq!(instr_tool.pointer("/inputSchema/required"), Some(&json!([])));
+
+        // 4. Direct tools/call (read) WITHOUT calling catdesk_instruction first
+        let read_resp = post_mcp_http(
+            State(server_state.clone()),
+            std_headers.clone(),
+            raw_mcp_request_body(
+                "tools/call",
+                json!({
+                    "name": "read",
+                    "arguments": {"paths": ["hello.txt"]}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let read_json: Value = serde_json::from_slice(
+            &to_bytes(read_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert!(read_json.get("error").is_none());
+        assert!(read_json["result"].get("structuredContent").is_none());
+        assert!(read_json["result"].get("_meta").is_none());
+        let text = read_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("hello from standard mcp"), "got: {text}");
+
+        // 5. catdesk_instruction works with empty arguments in Standard mode
+        let instr_resp = post_mcp_http(
+            State(server_state),
+            std_headers,
+            raw_mcp_request_body(
+                "tools/call",
+                json!({"name": "catdesk_instruction", "arguments": {}}),
+            ),
+        )
+        .await;
+        assert_eq!(instr_resp.status(), StatusCode::OK);
+        let instr_json: Value = serde_json::from_slice(
+            &to_bytes(instr_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert!(instr_json["result"]["isError"].is_null());
+        let instr_text = instr_json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!instr_text.is_empty());
+
+        let _ = std::fs::remove_file(config_path);
+        let _ = std::fs::remove_dir_all(workspace_root);
+        let _ = std::fs::remove_dir_all(config_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_router_routes_standard_mcp_tool_calls_without_openai_session() {
+        let _routing_guard = WORKSPACE_ROUTING_TEST_MUTEX.lock().await;
+        mcp::seed_router_devtools_tools_for_tests();
+        let root = unique_temp_path("catdesk-standard-router");
+        let worker_workspace = root.join("project");
+        let config_root = root.join("config");
+        std::fs::create_dir_all(&worker_workspace).unwrap();
+        std::fs::create_dir_all(&config_root).unwrap();
+        std::fs::write(worker_workspace.join("note.txt"), "routed standard mcp ok\n").unwrap();
+
+        let worker_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let worker_port = worker_listener.local_addr().unwrap().port();
+        let mut worker_app = AppState::new_for_test(
+            worker_port,
+            worker_workspace.to_string_lossy().into_owned(),
+            config_root.join("worker.toml"),
+        )
+        .unwrap();
+        worker_app.mcp_slug = "test".to_string();
+        worker_app.mode = Mode::Computer;
+        worker_app.tool_mode = ToolMode::MultiTools;
+        worker_app.workspace_worker = true;
+        let (worker_ui_tx, _worker_ui_rx) = unbounded_channel();
+        let worker_router = router(
+            Arc::new(Mutex::new(worker_app)),
+            None,
+            CommandJobManager::new(),
+            "/test/mcp".to_string(),
+            worker_ui_tx,
+        );
+        let worker_task = tokio::spawn(async move {
+            let _ = axum::serve(worker_listener, worker_router).await;
+        });
+
+        workspace_router::register_workspace(&worker_workspace.to_string_lossy(), worker_port)
+            .expect("register worker");
+
+        let mut router_app = AppState::new_for_test(
+            8787,
+            config_root.to_string_lossy().into_owned(),
+            config_root.join("router.toml"),
+        )
+        .unwrap();
+        router_app.mcp_slug = "test".to_string();
+        router_app.workspace_router = true;
+        let (router_ui_tx, _router_ui_rx) = unbounded_channel();
+        let router_state = ServerState {
+            app: Arc::new(Mutex::new(router_app)),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: router_ui_tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+
+        // Call tools/call through the shared Router with NO openai/session and NO Mcp-Session-Id.
+        let resp = post_mcp_http(
+            State(router_state),
+            HeaderMap::new(),
+            raw_mcp_request_body(
+                "tools/call",
+                json!({
+                    "name": "read",
+                    "arguments": {"paths": ["note.txt"]}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("error").is_none(), "unexpected error: {json}");
+        let text = json["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("routed standard mcp ok"), "got: {text}");
+
+        workspace_router::unregister_workspace(&worker_workspace.to_string_lossy(), worker_port)
+            .expect("unregister worker");
+        worker_task.abort();
+        let _ = worker_task.await;
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 /// The connector catalog is fixed; only tools/call binds a session to a worker.
@@ -4417,6 +4708,7 @@ async fn route_workspace_tool_call(
     body_bytes: &Bytes,
     headers: &HeaderMap,
     selection: Option<Selection<'_>>,
+    protocol_mode: McpProtocolMode,
 ) -> Option<Response<Body>> {
     let method = body.get("method").and_then(Value::as_str)?;
     if method != "tools/call" && method != "tools/list" {
@@ -4448,21 +4740,30 @@ async fn route_workspace_tool_call(
         return None;
     }
     if method == "tools/list" {
-        let mut response =
-            match mcp::router_tool_catalog(body.get("id").cloned(), show_detail_mode).await {
-                Ok(response) => response,
-                Err(message) => {
-                    return Some(modern_jsonrpc_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        body.get("id"),
-                        -32040,
-                        "DevToolsDiscoveryUnavailable",
-                        Some(json!({"message":message})),
-                    ));
+        let mut response = match protocol_mode {
+            McpProtocolMode::Modern => {
+                match mcp::router_tool_catalog(body.get("id").cloned(), show_detail_mode).await {
+                    Ok(response) => response,
+                    Err(message) => {
+                        return Some(modern_jsonrpc_error_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            body.get("id"),
+                            -32040,
+                            "DevToolsDiscoveryUnavailable",
+                            Some(json!({"message":message})),
+                        ));
+                    }
                 }
-            };
+            }
+            McpProtocolMode::Standard => {
+                mcp::standard_router_tool_catalog(body.get("id").cloned()).await
+            }
+        };
         if let Some(result) = response.result.as_mut() {
-            mcp::decorate_modern_result(method, result);
+            match protocol_mode {
+                McpProtocolMode::Modern => mcp::decorate_modern_result(method, result),
+                McpProtocolMode::Standard => mcp::standardize_tools_list_result(result),
+            }
         }
         return Some(
             Response::builder()
@@ -4474,16 +4775,22 @@ async fn route_workspace_tool_call(
                 .unwrap(),
         );
     }
-    let Some(session_id) = workspace_router::session_id_from_request(body) else {
-        return Some(modern_jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            body.get("id"),
-            -32042,
-            "WorkspaceSessionRequired",
-            Some(json!({
-                "message": "The shared CatDesk router requires params._meta.openai/session to route tools/call requests to a workspace worker."
-            })),
-        ));
+    let session_id = match protocol_mode {
+        McpProtocolMode::Modern => {
+            let Some(session_id) = workspace_router::session_id_from_request(body) else {
+                return Some(modern_jsonrpc_error_response(
+                    StatusCode::BAD_REQUEST,
+                    body.get("id"),
+                    -32042,
+                    "WorkspaceSessionRequired",
+                    Some(json!({
+                        "message": "The shared CatDesk router requires params._meta.openai/session to route tools/call requests to a workspace worker."
+                    })),
+                ));
+            };
+            session_id
+        }
+        McpProtocolMode::Standard => standard_session_id(body, headers),
     };
 
     let session_owned = session_id.to_string();
@@ -4519,7 +4826,7 @@ async fn route_workspace_tool_call(
     }
     let is_instruction =
         body.pointer("/params/name").and_then(Value::as_str) == Some("catdesk_instruction");
-    if !is_instruction && !binding.instruction_completed {
+    if protocol_mode == McpProtocolMode::Modern && !is_instruction && !binding.instruction_completed {
         let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
             Ok(req) => req,
             Err(err) => {
@@ -4557,7 +4864,11 @@ async fn route_workspace_tool_call(
         .header(header::CONTENT_TYPE, "application/json")
         .body(body_bytes.to_vec());
 
-    for name in ["mcp-protocol-version", "mcp-method", "mcp-name"] {
+    let forward_headers: &[&str] = match protocol_mode {
+        McpProtocolMode::Modern => &["mcp-protocol-version", "mcp-method", "mcp-name"],
+        McpProtocolMode::Standard => &["mcp-protocol-version", "mcp-session-id"],
+    };
+    for &name in forward_headers {
         if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
             request = request.header(name, value);
         }
@@ -4600,7 +4911,9 @@ async fn route_workspace_tool_call(
         }
     };
 
-    if let Ok(mut forwarded_json) = serde_json::from_slice::<Value>(&bytes) {
+    if protocol_mode == McpProtocolMode::Modern
+        && let Ok(mut forwarded_json) = serde_json::from_slice::<Value>(&bytes)
+    {
         let report = selection
             .filter(|_| {
                 is_instruction
@@ -4763,10 +5076,16 @@ async fn post_mcp_inner(
         }
     }
 
+    let protocol_mode = detect_mcp_protocol_mode(&body, headers);
     let request_summary = summarize_request(&body);
     let request_flow_event = request_flow_label(&body);
-    let dashboard_session = workspace_router::session_id_from_request(&body)
-        .map(workspace_router::dashboard_session_key);
+    let dashboard_session = match protocol_mode {
+        McpProtocolMode::Modern => workspace_router::session_id_from_request(&body)
+            .map(workspace_router::dashboard_session_key),
+        McpProtocolMode::Standard => Some(workspace_router::dashboard_session_key(
+            standard_session_id(&body, headers),
+        )),
+    };
 
     let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
         flow_id: STATELESS_FLOW_ID.to_string(),
@@ -4828,7 +5147,9 @@ async fn post_mcp_inner(
         message: format!("→ POST {mcp_path} {request_summary}"),
     });
 
-    if let Err(response) = validate_modern_request(&body, headers) {
+    if protocol_mode == McpProtocolMode::Modern
+        && let Err(response) = validate_modern_request(&body, headers)
+    {
         let _ = s.ui_events.send(ServerUiEvent::Log {
             level: "ERROR",
             message: format!("← POST {mcp_path} {request_summary} validation-error"),
@@ -4836,14 +5157,22 @@ async fn post_mcp_inner(
         return response;
     }
 
-    let selection = (req.method == "tools/call"
+    let selection = (protocol_mode == McpProtocolMode::Modern
+        && req.method == "tools/call"
         && req.params.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
     .then(|| instruction_model::parse(req.params.get("arguments")))
     .transpose();
 
     if let Ok(selection) = selection
-        && let Some(response) =
-            route_workspace_tool_call(&s, &body, &body_bytes, headers, selection).await
+        && let Some(response) = route_workspace_tool_call(
+            &s,
+            &body,
+            &body_bytes,
+            headers,
+            selection,
+            protocol_mode,
+        )
+        .await
     {
         let _ = s.ui_events.send(ServerUiEvent::RecordFlow {
             flow_id: STATELESS_FLOW_ID.to_string(),
@@ -4855,7 +5184,10 @@ async fn post_mcp_inner(
         return response;
     }
 
-    let show_detail_mode = show_detail_mode.unwrap_or(app_show_detail_mode);
+    let show_detail_mode = match protocol_mode {
+        McpProtocolMode::Modern => show_detail_mode.unwrap_or(app_show_detail_mode),
+        McpProtocolMode::Standard => ShowDetailMode::Disable,
+    };
     // Capture the rate when the call starts. Another request may update the
     // reported model while this tool is running.
     let mut model_rate = if req.method == "tools/call" && matches!(selection, Ok(None)) {
@@ -4872,8 +5204,24 @@ async fn post_mcp_inner(
         }
         Ok(None) => None,
     };
+    let instruction_completed = protocol_mode == McpProtocolMode::Standard
+        || s.instruction_gate.completed.load(Ordering::Acquire);
     let response = if let Some(message) = model_message {
         Some(mcp::catdesk_instruction_model_error(&req, message))
+    } else if protocol_mode == McpProtocolMode::Standard && req.method == "initialize" {
+        Some(mcp::handle_standard_initialize(&req))
+    } else if protocol_mode == McpProtocolMode::Standard && req.method == "prompts/list" {
+        Some(mcp::JsonRpcResponse::success(
+            req.id.clone(),
+            json!({ "prompts": [] }),
+        ))
+    } else if protocol_mode == McpProtocolMode::Standard
+        && req.method == "resources/templates/list"
+    {
+        Some(mcp::JsonRpcResponse::success(
+            req.id.clone(),
+            json!({ "resourceTemplates": [] }),
+        ))
     } else {
         mcp::handle_request_with_show_detail_mode(
             &req,
@@ -4885,7 +5233,7 @@ async fn post_mcp_inner(
             set_catdesk_as_co_author,
             handoff_enabled,
             sandbox_enabled,
-            s.instruction_gate.completed.load(Ordering::Acquire),
+            instruction_completed,
             &s.command_jobs,
             &s.devtools,
             show_detail_mode,
@@ -4921,16 +5269,25 @@ async fn post_mcp_inner(
                 attach_widget_usage(&mut resp.result, &usage, &app.all_time_usage());
                 turn_usage = Some(usage);
             }
-            attach_catdesk_instruction_actions(
-                &mut resp.result,
-                public_url.as_deref(),
-                &mcp_path,
-                mascot_seed,
-                partner_binagotchy_seed.as_deref(),
-            );
+            if protocol_mode == McpProtocolMode::Modern {
+                attach_catdesk_instruction_actions(
+                    &mut resp.result,
+                    public_url.as_deref(),
+                    &mcp_path,
+                    mascot_seed,
+                    partner_binagotchy_seed.as_deref(),
+                );
+            }
         }
         if let Some(result) = resp.result.as_mut() {
-            mcp::decorate_modern_result(&req.method, result);
+            match protocol_mode {
+                McpProtocolMode::Modern => mcp::decorate_modern_result(&req.method, result),
+                McpProtocolMode::Standard => match req.method.as_str() {
+                    "tools/list" => mcp::standardize_tools_list_result(result),
+                    "tools/call" => mcp::standardize_tool_result(result),
+                    _ => {}
+                },
+            }
         }
         response_json = Some(serde_json::to_value(resp).unwrap());
     }
@@ -5009,11 +5366,12 @@ async fn post_mcp_inner(
             "Internal error: request did not produce a JSON-RPC response",
         );
     };
-    let response_status = if response_json
-        .get("error")
-        .and_then(|error| error.get("code"))
-        .and_then(Value::as_i64)
-        == Some(-32601)
+    let response_status = if protocol_mode == McpProtocolMode::Modern
+        && response_json
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Value::as_i64)
+            == Some(-32601)
     {
         StatusCode::NOT_FOUND
     } else {
@@ -5021,11 +5379,23 @@ async fn post_mcp_inner(
     };
     let response_body = serde_json::to_string(&response_json).unwrap();
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(response_status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(response_body))
-        .unwrap()
+        .header(header::CONTENT_TYPE, "application/json");
+    if protocol_mode == McpProtocolMode::Standard
+        && req.method == "initialize"
+        && response_json.get("error").is_none()
+    {
+        let session_id = headers
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        builder = builder.header("mcp-session-id", session_id);
+    }
+    builder.body(Body::from(response_body)).unwrap()
 }
 
 // ── GET /<slug>/mcp — pure HTTP mode (no SSE) ───────────────
@@ -5033,6 +5403,7 @@ async fn post_mcp_inner(
 async fn get_mcp() -> Response<Body> {
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::ALLOW, "POST, DELETE")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"GET SSE stream is disabled in pure HTTP mode"}}"#,

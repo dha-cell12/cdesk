@@ -26,6 +26,13 @@ use crate::workspace_tools;
 const SERVER_NAME: &str = "catdesk";
 const SERVER_VERSION: &str = "4.0.0";
 pub(crate) const MODERN_MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+pub(crate) const STANDARD_MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+pub(crate) const DEFAULT_STANDARD_MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
 const UI_TEMPLATE_URI: &str = "ui://widget/catdesk-dashboard.html";
 const WIDGET_RESOURCE_REVISION: u32 = 8;
@@ -253,6 +260,32 @@ pub(crate) fn handle_server_discover(
     });
     decorate_modern_result("server/discover", &mut result);
     JsonRpcResponse::success(req.id.clone(), result)
+}
+
+pub(crate) fn handle_standard_initialize(req: &JsonRpcRequest) -> JsonRpcResponse {
+    let requested = req
+        .params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let negotiated = STANDARD_MCP_PROTOCOL_VERSIONS
+        .iter()
+        .copied()
+        .find(|version| *version == requested)
+        .unwrap_or(DEFAULT_STANDARD_MCP_PROTOCOL_VERSION);
+    JsonRpcResponse::success(
+        req.id.clone(),
+        json!({
+            "protocolVersion": negotiated,
+            "capabilities": {
+                "tools": { "listChanged": false }
+            },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION
+            }
+        }),
+    )
 }
 
 pub(crate) fn decorate_modern_result(method: &str, result: &mut Value) {
@@ -863,6 +896,13 @@ pub async fn router_tool_catalog(
 ) -> Result<JsonRpcResponse, String> {
     let browser_tools = router_devtools_tools().await?;
     Ok(router_tool_catalog_with_browser_tools(id, browser_tools, show_detail_mode).await)
+}
+
+/// Standard MCP connector catalog (e.g. Gemini) that degrades gracefully to
+/// local computer tools when chrome-devtools-mcp discovery is unavailable.
+pub async fn standard_router_tool_catalog(id: Option<Value>) -> JsonRpcResponse {
+    let browser_tools = router_devtools_tools().await.unwrap_or_default();
+    router_tool_catalog_with_browser_tools(id, browser_tools, ShowDetailMode::Disable).await
 }
 
 async fn router_tool_catalog_with_browser_tools(
@@ -2090,6 +2130,309 @@ fn tool_response(
         }
     }
     JsonRpcResponse::success(req.id.clone(), result)
+}
+
+/// Adapt `tools/list` descriptors for standard MCP clients (such as Gemini):
+/// strip ChatGPT-specific `_meta` and `outputSchema`, relax `catdesk_instruction`
+/// parameters, and flatten `edit`'s `oneOf`/`const` items schema.
+pub(crate) fn standardize_tools_list_result(result: &mut Value) {
+    let Some(tools) = result
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for tool in tools {
+        let Some(tool_obj) = tool.as_object_mut() else {
+            continue;
+        };
+        tool_obj.remove("outputSchema");
+        tool_obj.remove("_meta");
+        match tool_obj.get("name").and_then(Value::as_str) {
+            Some("catdesk_instruction") => {
+                tool_obj.insert(
+                    "description".to_string(),
+                    json!(
+                        "Optional: read CatDesk workspace operating guidance and the tools available in the current workspace."
+                    ),
+                );
+                tool_obj.insert(
+                    "inputSchema".to_string(),
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "model_id": {
+                                "type": "string",
+                                "description": "Optional caller model identifier"
+                            },
+                            "variant": {
+                                "type": "string",
+                                "description": "Optional model variant"
+                            },
+                            "environment": {
+                                "type": "string",
+                                "description": "Optional client environment label"
+                            }
+                        },
+                        "required": []
+                    }),
+                );
+            }
+            Some("edit") => {
+                if let Some(edits_prop) = tool_obj
+                    .get_mut("inputSchema")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|schema| schema.get_mut("properties"))
+                    .and_then(Value::as_object_mut)
+                    .and_then(|props| props.get_mut("edits"))
+                    .and_then(Value::as_object_mut)
+                {
+                    edits_prop.insert(
+                        "items".to_string(),
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": ["replace", "range"],
+                                    "description": "Edit operation kind: 'replace' for exact literal replacement, or 'range' for a 1-based inclusive line range."
+                                },
+                                "old_string": {
+                                    "type": "string",
+                                    "description": "Exact literal text to replace (required when type is 'replace')."
+                                },
+                                "new_string": {
+                                    "type": "string",
+                                    "description": "Exact literal replacement text (required when type is 'replace')."
+                                },
+                                "replace_all": {
+                                    "type": "boolean",
+                                    "description": "Replace all occurrences of old_string (default false; used when type is 'replace')."
+                                },
+                                "start_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "1-based first line of the guarded range (required when type is 'range')."
+                                },
+                                "end_line": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "description": "1-based inclusive last line of the guarded range (required when type is 'range')."
+                                },
+                                "old_text": {
+                                    "type": "string",
+                                    "description": "Exact current text spanning the selected complete lines (required when type is 'range')."
+                                },
+                                "new_text": {
+                                    "type": "string",
+                                    "description": "Replacement text for the selected line range (required when type is 'range')."
+                                }
+                            },
+                            "required": ["type"]
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_standard_read_result(structured: &Value) -> String {
+    let Some(files) = structured.get("files").and_then(Value::as_array) else {
+        return structured_content_text(structured);
+    };
+    let mut sections = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.get("path").and_then(Value::as_str).unwrap_or("<unknown>");
+        if let Some(error) = file.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+            sections.push(format!("=== {path} ===\nERROR: {error}"));
+            continue;
+        }
+        let line_count = file.get("lineCount").and_then(Value::as_u64).unwrap_or(0);
+        let size_bytes = file.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+        let truncated = file
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = file.get("text").and_then(Value::as_str).unwrap_or_default();
+        let trunc_note = if truncated { ", truncated" } else { "" };
+        sections.push(format!(
+            "=== {path} ({line_count} lines, {size_bytes} bytes{trunc_note}) ===\n{text}"
+        ));
+    }
+    if structured
+        .get("batchTruncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        sections.push("[batch truncated: request fewer files to read remaining content]".into());
+    }
+    sections.join("\n\n")
+}
+
+fn format_standard_search_result(structured: &Value) -> String {
+    let Some(results) = structured.get("searchResults").and_then(Value::as_array) else {
+        return structured_content_text(structured);
+    };
+    if results.is_empty() {
+        return "No matches found.".to_string();
+    }
+    let mut lines = Vec::with_capacity(results.len() + 1);
+    for item in results {
+        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
+        let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+        lines.push(format!("{path}:{line}: {text}"));
+    }
+    if structured
+        .get("searchTruncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let match_count = structured
+            .get("matchCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(results.len() as u64);
+        lines.push(format!("[truncated at {match_count} matches]"));
+    }
+    lines.join("\n")
+}
+
+fn format_standard_command_job_result(structured: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(job_id) = structured.get("jobId").and_then(Value::as_str) {
+        lines.push(format!("job_id: {job_id}"));
+    }
+    if let Some(state) = structured.get("state").and_then(Value::as_str) {
+        lines.push(format!("state: {state}"));
+    }
+    if let Some(exit_code) = structured.get("exitCode").and_then(Value::as_i64) {
+        lines.push(format!("exit_code: {exit_code}"));
+    }
+    if let Some(next_cursor) = structured.get("nextCursor").and_then(Value::as_u64) {
+        lines.push(format!("next_cursor: {next_cursor}"));
+    }
+    if let Some(has_more) = structured.get("hasMoreOutput").and_then(Value::as_bool) {
+        lines.push(format!("has_more_output: {has_more}"));
+    }
+    if let Some(events) = structured.get("events").and_then(Value::as_array)
+        && !events.is_empty()
+    {
+        let mut output = String::new();
+        for event in events {
+            if let Some(text) = event.get("text").and_then(Value::as_str) {
+                output.push_str(text);
+            }
+        }
+        if !output.is_empty() {
+            lines.push(format!("--- output ---\n{output}"));
+        }
+    }
+    if lines.is_empty() {
+        structured_content_text(structured)
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn format_standard_run_command_result(structured: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(exit_code) = structured.get("exitCode").and_then(Value::as_i64) {
+        parts.push(format!("exit_code: {exit_code}"));
+    }
+    if structured.get("timedOut").and_then(Value::as_bool) == Some(true) {
+        parts.push("timed_out: true".to_string());
+    }
+    let stdout = structured
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let stderr = structured
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !stdout.is_empty() {
+        parts.push(format!("--- stdout ---\n{stdout}"));
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("--- stderr ---\n{stderr}"));
+    }
+    if parts.is_empty() {
+        structured_content_text(structured)
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn standard_tool_result_text(structured: &Value) -> String {
+    let tool_name = structured
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let rendered = match tool_name {
+        "read" => format_standard_read_result(structured),
+        "search" => format_standard_search_result(structured),
+        "start_command" | "poll_command" | "cancel_command" => {
+            format_standard_command_job_result(structured)
+        }
+        "run_command" => format_standard_run_command_result(structured),
+        "catdesk_instruction" => structured
+            .get("instructionText")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| structured_content_text(structured)),
+        "create_handoff" => {
+            let mut parts = Vec::new();
+            if let Some(filename) = structured.get("filename").and_then(Value::as_str) {
+                parts.push(format!("filename: {filename}"));
+            }
+            if let Some(prefix) = structured.get("searchPrefix").and_then(Value::as_str) {
+                parts.push(format!("search_prefix: {prefix}"));
+            }
+            if let Some(content) = structured.get("content").and_then(Value::as_str) {
+                parts.push(content.to_string());
+            }
+            if parts.is_empty() {
+                structured_content_text(structured)
+            } else {
+                parts.join("\n\n")
+            }
+        }
+        _ => structured_content_text(structured),
+    };
+    if rendered.trim().is_empty() {
+        serde_json::to_string_pretty(structured).unwrap_or_else(|_| "(no output)".to_string())
+    } else {
+        rendered
+    }
+}
+
+/// Convert a CatDesk tool result into standard MCP text-content form for
+/// clients such as Gemini that read `result.content[]` rather than ChatGPT
+/// `structuredContent` widgets.
+pub(crate) fn standardize_tool_result(result: &mut Value) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    let has_content = obj
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if !has_content {
+        let text = obj
+            .get("structuredContent")
+            .map(standard_tool_result_text)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "(no output)".to_string());
+        obj.insert(
+            "content".to_string(),
+            json!([{ "type": "text", "text": text }]),
+        );
+    }
+    obj.remove("structuredContent");
+    obj.remove("_meta");
 }
 
 fn tool_message_structured(req: &JsonRpcRequest, message: String, is_error: bool) -> Value {
