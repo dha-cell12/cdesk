@@ -270,12 +270,69 @@ fn acquire_registry_lock_with_retries(
     crate::file_lock::acquire(&registry_lock_path(path), retry_count)
 }
 
+#[cfg(not(windows))]
+fn replace_registry_file(temporary_path: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temporary_path, path)
+}
+
+#[cfg(windows)]
+fn replace_registry_file(temporary_path: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let temporary_path = temporary_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    if unsafe {
+        MoveFileExW(
+            temporary_path.as_ptr(),
+            path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn load_registry(path: &Path) -> io::Result<WorkspaceRegistry> {
-    match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(WorkspaceRegistry::default()),
-        Ok(text) => toml::from_str(&text).map_err(io::Error::other),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorkspaceRegistry::default()),
-        Err(error) => Err(error),
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorkspaceRegistry::default());
+        }
+        Err(error) => return Err(error),
+    };
+    if bytes
+        .iter()
+        .all(|byte| byte.is_ascii_whitespace() || *byte == 0)
+    {
+        let _ = fs::remove_file(path);
+        return Ok(WorkspaceRegistry::default());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        let _ = fs::remove_file(path);
+        return Ok(WorkspaceRegistry::default());
+    };
+    match toml::from_str(text) {
+        Ok(registry) => Ok(registry),
+        Err(_) => {
+            // workspace_id.toml only stores ephemeral runtime state (PIDs, ports,
+            // heartbeats). A sudden power loss can leave a truncated or corrupted
+            // file; recover automatically instead of blocking startup.
+            let _ = fs::remove_file(path);
+            Ok(WorkspaceRegistry::default())
+        }
     }
 }
 
@@ -284,7 +341,26 @@ fn save_registry(path: &Path, registry: &WorkspaceRegistry) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = toml::to_string_pretty(registry).map_err(io::Error::other)?;
-    fs::write(path, text)
+    let temporary_path = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temporary_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = replace_registry_file(&temporary_path, path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn canonical_workspace(workspace_root: &str) -> io::Result<String> {
@@ -386,10 +462,12 @@ fn remove_pending_generation(registry: &mut WorkspaceRegistry, session_id: &str,
 
 fn prune_stale_router_clients(registry: &mut WorkspaceRegistry) {
     let ttl_ms: u64 = ROUTER_CLIENT_TTL.as_millis().try_into().unwrap_or(u64::MAX);
-    let oldest_live = now_millis().saturating_sub(ttl_ms);
+    let now = now_millis();
+    let oldest_live = now.saturating_sub(ttl_ms);
+    let newest_live = now.saturating_add(ttl_ms);
     registry
         .router_clients
-        .retain(|client| client.last_seen_ms >= oldest_live);
+        .retain(|client| client.last_seen_ms >= oldest_live && client.last_seen_ms <= newest_live);
     registry.worker_port_reservations.retain(|reservation| {
         registry.router_clients.iter().any(|client| {
             client.workspace == reservation.workspace && client.pid == reservation.pid
@@ -2043,5 +2121,65 @@ mod tests {
         assert!(missing.contains("ProjectBeta"), "got: {missing}");
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_registry_recovers_from_corrupted_truncated_or_nul_files() {
+        let path = test_registry_path("corrupted-recovery");
+
+        // 1. All NUL bytes (typical Windows NTFS artifact after abrupt power loss)
+        fs::write(&path, vec![0u8; 256]).expect("write NUL file");
+        let recovered = load_registry(&path).expect("recover from NUL file");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 2. Truncated TOML
+        fs::write(&path, "[[workspaces]]\nworkspace = \"E:\\\\Rom\"\nport = ").expect("write truncated");
+        let recovered = load_registry(&path).expect("recover from truncated TOML");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 3. Invalid UTF-8 bytes
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf8");
+        let recovered = load_registry(&path).expect("recover from invalid UTF-8");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 4. Subsequent atomic save + load works cleanly
+        let sample = WorkspaceRegistry {
+            workspaces: vec![WorkspaceRegistration {
+                workspace: "/tmp/recovered".into(),
+                port: 3201,
+                pid: std::process::id(),
+            }],
+            ..WorkspaceRegistry::default()
+        };
+        save_registry(&path, &sample).expect("atomic save");
+        let loaded = load_registry(&path).expect("reload saved registry");
+        assert_eq!(loaded.workspaces, sample.workspaces);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prune_stale_router_clients_drops_future_dated_entries() {
+        let mut registry = WorkspaceRegistry {
+            router_clients: vec![
+                RouterClient {
+                    workspace: "/tmp/future".into(),
+                    pid: 1,
+                    last_seen_ms: now_millis().saturating_add(120_000),
+                },
+                RouterClient {
+                    workspace: "/tmp/current".into(),
+                    pid: 2,
+                    last_seen_ms: now_millis(),
+                },
+            ],
+            ..WorkspaceRegistry::default()
+        };
+        prune_stale_router_clients(&mut registry);
+        assert_eq!(registry.router_clients.len(), 1);
+        assert_eq!(registry.router_clients[0].workspace, "/tmp/current");
     }
 }

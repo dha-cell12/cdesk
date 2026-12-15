@@ -4946,6 +4946,66 @@ mod tests {
         let _ = task_b.await;
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn modern_non_openai_worker_disables_widget_change_tracking() {
+        let root = unique_temp_path("catdesk-modern-gemini-no-widget");
+        let config_root = root.join("config");
+        std::fs::create_dir_all(&config_root).unwrap();
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+
+        let mut app = AppState::new_for_test(
+            8787,
+            root.to_string_lossy().into_owned(),
+            config_root.join("worker.toml"),
+        )
+        .unwrap();
+        app.mode = Mode::Computer;
+        app.tool_mode = ToolMode::MultiTools;
+        app.workspace_worker = true;
+        app.show_detail_mode = ShowDetailMode::Expanded;
+        let (ui_tx, _ui_rx) = unbounded_channel();
+        let state = ServerState {
+            app: Arc::new(Mutex::new(app)),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: ui_tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+
+        let body = mcp_request_body(
+            "tools/call",
+            json!({
+                "name": "read",
+                "arguments": {"paths": ["note.txt"]}
+            }),
+        );
+        let mut headers = modern_mcp_headers_for_body(&body);
+        headers.insert(INTERNAL_BYPASS_INSTRUCTION_GATE_HEADER, "1".parse().unwrap());
+
+        let resp = post_mcp_http(State(state), headers, body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let payload: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(payload.get("error").is_none(), "unexpected error: {payload}");
+        assert!(
+            payload["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("hello")
+        );
+        assert!(
+            payload
+                .get("result")
+                .and_then(|result| result.get("_meta"))
+                .and_then(|meta| meta.get(WIDGET_PAYLOAD_META_KEY))
+                .is_none(),
+            "non-OpenAI Modern worker calls should skip ChatGPT widget metadata: {payload}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 /// The connector catalog is fixed; only tools/call binds a session to a worker.
@@ -5567,6 +5627,9 @@ async fn post_mcp_inner(
     }
 
     let show_detail_mode = match protocol_mode {
+        McpProtocolMode::Modern if bypass_instruction_gate && !has_openai_session => {
+            ShowDetailMode::Disable
+        }
         McpProtocolMode::Modern => show_detail_mode.unwrap_or(app_show_detail_mode),
         McpProtocolMode::Standard => ShowDetailMode::Disable,
     };
