@@ -2697,7 +2697,7 @@ fn workspace_agents_path(workspace_root: &str) -> PathBuf {
 }
 
 fn catdesk_agents_path() -> std::io::Result<PathBuf> {
-    Ok(user_home_dir()?.join(".catdesk").join("AGENTS.md"))
+    Ok(user_home_dir()?.join(crate::state::APP_CONFIG_DIR_NAME).join("AGENTS.md"))
 }
 
 fn codex_agents_path() -> PathBuf {
@@ -6399,6 +6399,7 @@ mod tests {
             Some(content.len() as u64)
         );
         assert!(!workspace_root.join(".catdesk").exists());
+        assert!(!workspace_root.join(".catgem").exists());
 
         let widget_payload = response
             .result
@@ -6463,6 +6464,7 @@ mod tests {
                 .is_some_and(|filename| filename.starts_with("catdesk_handoff_"))
         );
         assert!(!workspace_root.join(".catdesk").exists());
+        assert!(!workspace_root.join(".catgem").exists());
 
         let _ = std::fs::remove_dir_all(workspace_root);
     }

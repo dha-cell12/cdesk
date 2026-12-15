@@ -5335,11 +5335,11 @@
                 renderAgentsFanSector(
                   "catdesk",
                   current.agentsCatdeskAvailable
-                    ? "Use ~/.catdesk"
-                    : "~/.catdesk is unavailable",
+                    ? "Use ~/.catgem"
+                    : "~/.catgem is unavailable",
                   current.agentsCatdeskAvailable
-                    ? "~/.catdesk"
-                    : "~/.catdesk (unavailable)",
+                    ? "~/.catgem"
+                    : "~/.catgem (unavailable)",
                   "M48.55 96.55L78.77 107.07A58 58 0 0 1 55.08 136.97L37.93 109.95A26 26 0 0 0 48.55 96.55Z",
                   "translate(56.13 113.47)",
                   '<g transform="translate(-8 -8)">' +
@@ -5840,11 +5840,11 @@
               } else if (option === "catdesk") {
                 isDisabled = !view.agentsCatdeskAvailable;
                 hintText = isDisabled
-                  ? "~/.catdesk (unavailable)"
-                  : "~/.catdesk";
+                  ? "~/.catgem (unavailable)"
+                  : "~/.catgem";
                 ariaLabel = isDisabled
-                  ? "~/.catdesk is unavailable"
-                  : "Use ~/.catdesk";
+                  ? "~/.catgem is unavailable"
+                  : "Use ~/.catgem";
               } else if (option === "codex") {
                 isDisabled = !view.agentsCodexAvailable;
                 hintText = isDisabled

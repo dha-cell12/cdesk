@@ -230,7 +230,7 @@ Headless 啟動不開 TUI，也不會跳出選單。每次都要指定 `--mode`�
 
 1. 先關閉其他正在執行的 CatDesk 工作區，把網域加到 Cloudflare。在執行 CatDesk 的電腦安裝 [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)，確認終端機找得到這個指令。
 2. 在 CatDesk 啟動畫面按 `s`，選**隧道服務 → Cloudflare**。如果是新 Tunnel，在 [Cloudflare 後台](https://developers.cloudflare.com/tunnel/get-started/)選 **Networking → Tunnels → Create Tunnel**。到了 **Install and Run**，把含有 token 的指令（手動執行或安裝服務的指令）貼進 CatDesk，也可以只貼 token。按 Enter 後，CatDesk 會擷取 token 並先建立暫時連線。不要執行複製的指令。
-3. 等 Cloudflare 後台偵測到連線，按 **Continue**。在 **Networking → Tunnels** 點進那條 Tunnel，從 **Routes** 頁籤選 **Add route → Published application**。**Subdomain** 建議填專用的子網域（如 `catdesk`），**Domain** 選你的網域，**Path** 留空。**Service URL** 填 `http://127.0.0.1:3200`，末尾不加 `/`，再按 **Add route**。
+3. 等 Cloudflare 後台偵測到連線，按 **Continue**。在 **Networking → Tunnels** 點進那條 Tunnel，從 **Routes** 頁籤選 **Add route → Published application**。**Subdomain** 建議填專用的子網域（如 `catdesk`），**Domain** 選你的網域，**Path** 留空。**Service URL** 填 `http://127.0.0.1:4200`，末尾不加 `/`，再按 **Add route**。
 4. 回 CatDesk 填 **Full hostname**，按 Enter 儲存。CatDesk 會關閉設定時的暫時連線。如果之前已經存過 token 和網域，可以留空保留原 token，直接進入網域設定。
 5. 按 Esc 回啟動畫面，照常啟動 CatDesk，不要設定 `PORT`。等畫面顯示 MCP Server URL，把完整網址填進 ChatGPT，驗證方式選 `None`。如果原本用 ngrok，請更新 Connector 的網址或新增一個。
 
@@ -247,18 +247,18 @@ cd ~/ProjectA
 catdesk
 ```
 
-第一個指令會啟動**獨立的背景 Router 程序**，在 `3200` 連接埠管理公開 Connector 和選用的隧道。前景 CatDesk 本身則是工作區 Worker，使用 `3201`–`3299` 中的連接埠。接著在另一個專案再次啟動：
+第一個指令會啟動**獨立的背景 Router 程序**，在 `4200` 連接埠管理公開 Connector 和選用的隧道。前景 CatDesk 本身則是工作區 Worker，使用 `4201`–`4299` 中的連接埠。接著在另一個專案再次啟動：
 
 ```bash
 cd ~/ProjectB
 catdesk
 ```
 
-新的前景 CatDesk 同樣作為工作區 Worker，使用 `3201`–`3299` 中的可用連接埠，不再建立第二條隧道或 Connector。
+新的前景 CatDesk 同樣作為工作區 Worker，使用 `4201`–`4299` 中的可用連接埠，不再建立第二條隧道或 Connector。
 
-CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對話識別碼；Router 的 `tools/list` 不需要 Session ID，也不查詢正在執行的 Worker；首次探索時會啟動 `chrome-devtools-mcp`，取得實際瀏覽器工具 schema，並於 Router 程序內快取成功的探索結果，連同 CatDesk 電腦工具一起公開。若探索失敗，會回傳 `DevToolsDiscoveryUnavailable`，下次呼叫 `tools/list` 時可以重新嘗試。若目前只有一個 live workspace，新 Session 會直接綁定該 Workspace，而且同一個 Workspace 可以同時服務多個 Session；若同時有多個 live workspace，CatDesk 會暫停第一次工具呼叫，並在 TUI 要求使用者選擇要綁定的 Workspace。綁定後，每個 Session 都必須先成功呼叫 `catdesk_instruction`，才能使用其他工具。選到的 Worker 會回傳該 Workspace 啟用的工具名稱，Connector 的全域 `tools/list` 維持不變。重新綁定時，Session 必須重新讀取說明。後續工具呼叫會維持在選定的 Workspace，不會自動遷移 Session。如果綁定的 Worker 不支援某項工具，就由該 Worker 回傳錯誤。CatDesk 會把本機 workspace/session 對應關係存在 `~/.catdesk/workspace_id.toml`。
+CatDesk 要求 `tools/call` 帶有 `_meta["openai/session"]`，作為匿名對話識別碼；Router 的 `tools/list` 不需要 Session ID，也不查詢正在執行的 Worker；首次探索時會啟動 `chrome-devtools-mcp`，取得實際瀏覽器工具 schema，並於 Router 程序內快取成功的探索結果，連同 CatDesk 電腦工具一起公開。若探索失敗，會回傳 `DevToolsDiscoveryUnavailable`，下次呼叫 `tools/list` 時可以重新嘗試。若目前只有一個 live workspace，新 Session 會直接綁定該 Workspace，而且同一個 Workspace 可以同時服務多個 Session；若同時有多個 live workspace，CatDesk 會暫停第一次工具呼叫，並在 TUI 要求使用者選擇要綁定的 Workspace。綁定後，每個 Session 都必須先成功呼叫 `catdesk_instruction`，才能使用其他工具。選到的 Worker 會回傳該 Workspace 啟用的工具名稱，Connector 的全域 `tools/list` 維持不變。重新綁定時，Session 必須重新讀取說明。後續工具呼叫會維持在選定的 Workspace，不會自動遷移 Session。如果綁定的 Worker 不支援某項工具，就由該 Worker 回傳錯誤。CatDesk 會把本機 workspace/session 對應關係存在 `~/.catgem/workspace_id.toml`。
 
-因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `3200`）會在還有 Worker 註冊時持續運作；Router 停止時，Worker 會嘗試重新啟動它。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug、隧道服務或網域；請先退出其他工作區，再於啟動服務前修改連接器設定。Connector 和其他全域偏好仍共用 `~/.catdesk/config.toml`。控制範圍和工具權限不會儲存；每個 Worker 維持本次啟動所選的模式。
+因此 Project A 與 Project B 仍各自保有 CatDesk 原本的 workspace path guard，但只需要一個公開 connector。重新啟動某個 Workspace 裡的 CatDesk 會清除該 Workspace 原有的 Session 綁定，這些對話會在下一次工具呼叫時重新決定 Workspace。獨立的背景 Router（連接埠 `4200`）會在還有 Worker 註冊時持續運作；Router 停止時，Worker 會嘗試重新啟動它。當其他 CatDesk 工作區仍在執行時，不能修改 MCP slug、隧道服務或網域；請先退出其他工作區，再於啟動服務前修改連接器設定。Connector 和其他全域偏好仍共用 `~/.catgem/config.toml`。控制範圍和工具權限不會儲存；每個 Worker 維持本次啟動所選的模式。
 
 # 技術架構
 
@@ -384,7 +384,7 @@ Workspace 就是 CatDesk 可以操作的根目錄。
 可以放這 3 個地方：
 
 1. Workspace root
-2. `~/.catdesk/AGENTS.md`
+2. `~/.catgem/AGENTS.md`
 3. `~/.codex/AGENTS.md`
 
 CatDesk 會照這個順序找 `AGENTS.md`。每次呼叫 `catdesk_instruction` 都會重新檢查，你也可以手動指定要用哪一份。
@@ -425,7 +425,7 @@ CatDesk 會照這個順序找 `AGENTS.md`。每次呼叫 `catdesk_instruction` �
 https://xxxx.ngrok-free.dev/Ab3kL9xQ2pTm7VhC/mcp
 ```
 
-網域和隨機路徑會儲存在 `~/.catdesk/config.toml`。只要完整網址不變，重啟 CatDesk 後就能沿用同一個 Connector。
+網域和隨機路徑會儲存在 `~/.catgem/config.toml`。只要完整網址不變，重啟 CatDesk 後就能沿用同一個 Connector。
 
 # 關於 Binagotchy
 
@@ -436,4 +436,4 @@ https://xxxx.ngrok-free.dev/Ab3kL9xQ2pTm7VhC/mcp
 
 是一隻可愛的鯊貓！其實 Binagotchy 比 CatDesk 更早做好，只是後來我們決定把它一起放進這個專案。
 
-CatDesk 每次啟動時預設都會隨機產生一隻 Binagotchy。有看到喜歡的可以直接在啟動畫面設為夥伴。所有產生過的 Binagotchy 都會自動存到 `~/.catdesk/binagotchy`，也可以匯出成 `.png` 或 `.gif`，想用在哪都行。CatDesk 和 Binagotchy 都是 MIT License。另外，Binagotchy 完全是用腳本生成的，並沒有用到任何 text-to-image 或 diffusion model。
+CatDesk 每次啟動時預設都會隨機產生一隻 Binagotchy。有看到喜歡的可以直接在啟動畫面設為夥伴。所有產生過的 Binagotchy 都會自動存到 `~/.catgem/binagotchy`，也可以匯出成 `.png` 或 `.gif`，想用在哪都行。CatDesk 和 Binagotchy 都是 MIT License。另外，Binagotchy 完全是用腳本生成的，並沒有用到任何 text-to-image 或 diffusion model。

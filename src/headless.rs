@@ -71,7 +71,7 @@ fn validate_config(config: &AppConfig, explicit_port: Option<u16>) -> io::Result
     let configured = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
     if config.tunnel_provider == TunnelProvider::Cloudflare && explicit_port.is_some() {
         return Err(invalid_input(
-            "Cloudflare Tunnel uses the shared Router on port 3200; start CatDesk without PORT.",
+            "Cloudflare Tunnel uses the shared Router on port 4200; start CatDesk without PORT.",
         ));
     }
     let tunnel_configured = match config.tunnel_provider {
@@ -286,6 +286,6 @@ mod tests {
         config.cloudflare_hostname = Some("example.test".into());
         config.cloudflare_tunnel_token = Some("token".into());
         assert!(validate_config(&config, None).is_ok());
-        assert!(validate_config(&config, Some(3200)).is_err());
+        assert!(validate_config(&config, Some(4200)).is_err());
     }
 }

@@ -131,8 +131,9 @@ impl PublicProbe {
 
         if !response.status().is_success() {
             return Err(format!(
-                "Public hostname returned HTTP {}; check the hostname route to http://127.0.0.1:3200",
-                response.status().as_u16()
+                "Public hostname returned HTTP {}; check the hostname route to http://127.0.0.1:{}",
+                response.status().as_u16(),
+                crate::workspace_router::ROUTER_PORT
             ));
         }
         if response

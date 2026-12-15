@@ -230,7 +230,7 @@ Press `l` again to save the layout for future launches, `Esc` to discard your ch
 
 1. Quit any other CatDesk workspaces. Add your domain to Cloudflare and install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the computer running CatDesk. Make sure `cloudflared` is on `PATH`.
 2. In the CatDesk launcher, press `s` and choose **Tunnel provider → Cloudflare**. For a new tunnel, go to **Networking → Tunnels → Create Tunnel** in the [Cloudflare dashboard](https://developers.cloudflare.com/tunnel/get-started/). Under **Install and Run**, copy a command that includes the token (the manual run or service install command) and paste it into CatDesk, or paste just the token. Press Enter. CatDesk extracts the token and starts a temporary connection. Do not run the copied command.
-3. Wait for the Cloudflare dashboard to detect the connection, then click **Continue**. In **Networking → Tunnels**, open that tunnel. On its **Routes** tab, select **Add route → Published application**. Choose a dedicated **Subdomain** (such as `catdesk`) and your **Domain**. Leave **Path** blank and set **Service URL** to `http://127.0.0.1:3200` with no trailing slash. Select **Add route**.
+3. Wait for the Cloudflare dashboard to detect the connection, then click **Continue**. In **Networking → Tunnels**, open that tunnel. On its **Routes** tab, select **Add route → Published application**. Choose a dedicated **Subdomain** (such as `catdesk`) and your **Domain**. Leave **Path** blank and set **Service URL** to `http://127.0.0.1:4200` with no trailing slash. Select **Add route**.
 4. In CatDesk, enter the **Full hostname** and press Enter to save. CatDesk closes the temporary setup connection. If you already saved a token and hostname, you can keep the token and go straight to the hostname step.
 5. Press Esc to return to the launcher and start CatDesk normally, without setting `PORT`. Wait for the MCP Server URL, then use the full URL in ChatGPT with authentication set to `None`. If you previously used ngrok, update the connector or create a new one for the new URL.
 
@@ -247,18 +247,18 @@ cd ~/ProjectA
 catdesk
 ```
 
-The first command launches a **separate background router process** on port `3200`, hosting the single public connector and its selected tunnel. The foreground CatDesk runs as a workspace worker on a port in `3201`–`3299`. Start CatDesk again from another project:
+The first command launches a **separate background router process** on port `4200`, hosting the single public connector and its selected tunnel. The foreground CatDesk runs as a workspace worker on a port in `4201`–`4299`. Start CatDesk again from another project:
 
 ```bash
 cd ~/ProjectB
 catdesk
 ```
 
-The new foreground process also runs as a workspace worker on a free local port in `3201`–`3299`, without opening another tunnel or connector.
+The new foreground process also runs as a workspace worker on a free local port in `4201`–`4299`, without opening another tunnel or connector.
 
-For `tools/call`, CatDesk requires `_meta["openai/session"]`, an anonymized conversation identifier. The router's `tools/list` exposes CatDesk computer tools and discovers browser tools directly from `chrome-devtools-mcp` on the first discovery request, without consulting live workers or requiring a session ID. It starts `chrome-devtools-mcp` to fetch the actual tool schemas and caches successful discovery for the router process; a failed discovery returns `DevToolsDiscoveryUnavailable` and can be retried by a subsequent `tools/list` request. If only one live workspace is available, a new session binds there automatically, and multiple sessions may share that workspace. If multiple live workspaces are available, CatDesk pauses the first tool call and asks the user in TUI which workspace to bind. After binding, each session must call `catdesk_instruction` successfully before it can use other tools. The selected worker returns the tool names enabled in that workspace; the connector's global `tools/list` remains unchanged. If a session is bound again, it must read the instructions for the new binding. Later tool calls stay in the selected workspace. If the bound worker does not support a requested tool, it returns an error. The router never migrates a bound session. CatDesk stores the local workspace/session mapping in `~/.catdesk/workspace_id.toml`.
+For `tools/call`, CatDesk requires `_meta["openai/session"]`, an anonymized conversation identifier. The router's `tools/list` exposes CatDesk computer tools and discovers browser tools directly from `chrome-devtools-mcp` on the first discovery request, without consulting live workers or requiring a session ID. It starts `chrome-devtools-mcp` to fetch the actual tool schemas and caches successful discovery for the router process; a failed discovery returns `DevToolsDiscoveryUnavailable` and can be retried by a subsequent `tools/list` request. If only one live workspace is available, a new session binds there automatically, and multiple sessions may share that workspace. If multiple live workspaces are available, CatDesk pauses the first tool call and asks the user in TUI which workspace to bind. After binding, each session must call `catdesk_instruction` successfully before it can use other tools. The selected worker returns the tool names enabled in that workspace; the connector's global `tools/list` remains unchanged. If a session is bound again, it must read the instructions for the new binding. Later tool calls stay in the selected workspace. If the bound worker does not support a requested tool, it returns an error. The router never migrates a bound session. CatDesk stores the local workspace/session mapping in `~/.catgem/workspace_id.toml`.
 
-This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `3200` stays alive while workers are registered, and workers attempt to restore it if the Router stops. Connector settings (MCP slug, tunnel provider, and hostname) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. The connector and other global preferences remain shared in `~/.catdesk/config.toml`. The control scope and tool permissions are not saved; each worker keeps the choices made at its own launch.
+This means Project A and Project B can stay isolated behind their own CatDesk workspace guards while sharing one ChatGPT connector. Restarting CatDesk inside a workspace clears that workspace's existing session bindings, so those conversations resolve a workspace again on their next tool call. The separate background router on port `4200` stays alive while workers are registered, and workers attempt to restore it if the Router stops. Connector settings (MCP slug, tunnel provider, and hostname) cannot be changed while other CatDesk workspaces are active. Quit the other workspaces first, then make the change before starting services. The connector and other global preferences remain shared in `~/.catgem/config.toml`. The control scope and tool permissions are not saved; each worker keeps the choices made at its own launch.
 
 # Stack
 
@@ -353,14 +353,14 @@ Yes. CatDesk auto-detects **Standard MCP (Streamable HTTP)** clients (such as **
 
 - Handles standard `initialize` (negotiating `2025-11-25`, `2025-06-18`, `2025-03-26`, or `2024-11-05`) and `notifications/initialized`.
 - Does not require ChatGPT-only headers (`Mcp-Method`, `Mcp-Name`, `params._meta["openai/session"]`) or the OpenAI `catdesk_instruction` prerequisite gate.
-- Routes through the shared port `3200` Router (Cloudflare Tunnel / ngrok) using `Mcp-Session-Id` or a default stateless session.
+- Routes through the shared port `4200` Router (Cloudflare Tunnel / ngrok) using `Mcp-Session-Id` or a default stateless session.
 - Emits standard text `result.content[]` output and Gemini-compatible tool schemas (without ChatGPT widget metadata).
 
 To connect from **Gemini Web** (`gemini.google.com`): go to **Settings → Connected Apps → Custom apps → Add a custom app**, paste the full **MCP Server URL** shown in the CatDesk TUI, and approve the connection. (If connecting through **Gemini Enterprise Agent Platform / Agent Gateway**, ensure your Cloudflare hostname is registered in Agent Registry and granted IAP egress permission so outbound calls are not blocked with `HTTP 403 Egress request is not authorized`.)
 
 ### Multi-workspace routing for Gemini (1 shared MCP or per-project URL)
 
-When running multiple CatDesk workspaces simultaneously behind one shared Router (`port 3200`), Gemini supports two deterministic ways to target a specific project without session conflicts—even when starting new chats:
+When running multiple CatDesk workspaces simultaneously behind one shared Router (`port 4200`), Gemini supports two deterministic ways to target a specific project without session conflicts—even when starting new chats:
 
 1. **Single shared MCP + Project/Gem Instructions (recommended when sharing 1 connector)**:
    - Every routed CatDesk tool accepts an optional `workspace` parameter (folder name like `"ProjectA"` or full path), and `list_workspaces` returns all live workspaces.
@@ -404,7 +404,7 @@ File tools use this directory as their base path, and paths outside the workspac
 You can put it in 3 places.
 
 1. Workspace root
-2. `~/.catdesk/AGENTS.md`
+2. `~/.catgem/AGENTS.md`
 3. `~/.codex/AGENTS.md`
 
 CatDesk checks these locations for `AGENTS.md` in this order. This happens every time `catdesk_instruction` is called. You can also manually choose which `AGENTS.md` to use.
@@ -445,7 +445,7 @@ So the full URL looks like this:
 https://xxxx.ngrok-free.dev/Ab3kL9xQ2pTm7VhC/mcp
 ```
 
-The selected hostname and random path are saved in `~/.catdesk/config.toml`. You can reuse the connector after restarting CatDesk as long as the full URL doesn't change.
+The selected hostname and random path are saved in `~/.catgem/config.toml`. You can reuse the connector after restarting CatDesk as long as the full URL doesn't change.
 
 # About Binagotchy
 
@@ -456,4 +456,4 @@ The selected hostname and random path are saved in `~/.catdesk/config.toml`. You
 
 The character is a cute shark-cat! We actually made this before CatDesk and decided to put it in the project.
 
-By default, CatDesk will generate a random Binagotchy every time you start it. If you see a cute one, you can set it as your partner on the launch screen. The system will also automatically save every Binagotchy in `~/.catdesk/binagotchy`. You can download it too (or, to be accurate, export it)! Both `.png` and `.gif` are supported. Feel free to use it anywhere. This project and Binagotchy are both under the MIT License. By the way, Binagotchy is generated using pure scripts and does not use any text-to-image or diffusion model.
+By default, CatDesk will generate a random Binagotchy every time you start it. If you see a cute one, you can set it as your partner on the launch screen. The system will also automatically save every Binagotchy in `~/.catgem/binagotchy`. You can download it too (or, to be accurate, export it)! Both `.png` and `.gif` are supported. Feel free to use it anywhere. This project and Binagotchy are both under the MIT License. By the way, Binagotchy is generated using pure scripts and does not use any text-to-image or diffusion model.

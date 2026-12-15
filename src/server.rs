@@ -39,7 +39,7 @@ const STATELESS_FLOW_ID: &str = "stateless";
 
 fn write_tools_list_diagnostic(has_session: bool) -> std::io::Result<()> {
     let path = crate::state::user_home_dir()?
-        .join(".catdesk")
+        .join(crate::state::APP_CONFIG_DIR_NAME)
         .join("router-diagnostic.log");
     append_tools_list_diagnostic(&path, has_session)
 }

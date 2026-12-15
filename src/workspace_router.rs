@@ -13,9 +13,9 @@ use crate::instruction_model::{Environment, InstructionReport};
 use crate::state::user_home_dir;
 use crate::tunnel::{TunnelProvider, TunnelStatus};
 
-pub const ROUTER_PORT: u16 = 3200;
-pub const WORKER_PORT_START: u16 = 3201;
-pub const WORKER_PORT_END: u16 = 3299;
+pub const ROUTER_PORT: u16 = 4200;
+pub const WORKER_PORT_START: u16 = 4201;
+pub const WORKER_PORT_END: u16 = 4299;
 const REGISTRY_FILE_NAME: &str = "workspace_id.toml";
 const LOCK_RETRY_COUNT: usize = 100;
 const ROUTER_START_LOCK_RETRY_COUNT: usize = 3_000;
@@ -224,7 +224,7 @@ pub struct RouterStartupLock {
 }
 
 fn registry_path() -> io::Result<PathBuf> {
-    Ok(user_home_dir()?.join(".catdesk").join(REGISTRY_FILE_NAME))
+    Ok(user_home_dir()?.join(crate::state::APP_CONFIG_DIR_NAME).join(REGISTRY_FILE_NAME))
 }
 
 fn registry_lock_path(path: &Path) -> PathBuf {
