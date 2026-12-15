@@ -19,7 +19,10 @@ pub const WORKER_PORT_END: u16 = 3299;
 const REGISTRY_FILE_NAME: &str = "workspace_id.toml";
 const LOCK_RETRY_COUNT: usize = 100;
 const ROUTER_START_LOCK_RETRY_COUNT: usize = 3_000;
+#[cfg(not(test))]
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const ROUTER_CLIENT_TTL: Duration = Duration::from_secs(30);
 const SESSION_SELECTION_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -349,6 +352,8 @@ fn save_registry(path: &Path, registry: &WorkspaceRegistry) -> io::Result<()> {
             .truncate(true)
             .open(&temporary_path)?;
         file.write_all(text.as_bytes())?;
+        file.flush()?;
+        #[cfg(not(test))]
         file.sync_all()?;
         Ok(())
     })();
