@@ -596,7 +596,7 @@ fn extract_and_strip_workspace_arg(body: &Value) -> (Option<String>, Option<Byte
         return (None, None);
     };
     let target = raw_workspace
-        .and_then(Value::as_str)
+        .as_str()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
