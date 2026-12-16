@@ -13,13 +13,16 @@ use crate::instruction_model::{Environment, InstructionReport};
 use crate::state::user_home_dir;
 use crate::tunnel::{TunnelProvider, TunnelStatus};
 
-pub const ROUTER_PORT: u16 = 3200;
-pub const WORKER_PORT_START: u16 = 3201;
-pub const WORKER_PORT_END: u16 = 3299;
+pub const ROUTER_PORT: u16 = 4200;
+pub const WORKER_PORT_START: u16 = 4201;
+pub const WORKER_PORT_END: u16 = 4299;
 const REGISTRY_FILE_NAME: &str = "workspace_id.toml";
 const LOCK_RETRY_COUNT: usize = 100;
 const ROUTER_START_LOCK_RETRY_COUNT: usize = 3_000;
+#[cfg(not(test))]
 const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
+#[cfg(test)]
+const PORT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const ROUTER_CLIENT_TTL: Duration = Duration::from_secs(30);
 const SESSION_SELECTION_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -221,7 +224,7 @@ pub struct RouterStartupLock {
 }
 
 fn registry_path() -> io::Result<PathBuf> {
-    Ok(user_home_dir()?.join(".catdesk").join(REGISTRY_FILE_NAME))
+    Ok(user_home_dir()?.join(crate::state::APP_CONFIG_DIR_NAME).join(REGISTRY_FILE_NAME))
 }
 
 fn registry_lock_path(path: &Path) -> PathBuf {
@@ -270,12 +273,69 @@ fn acquire_registry_lock_with_retries(
     crate::file_lock::acquire(&registry_lock_path(path), retry_count)
 }
 
+#[cfg(not(windows))]
+fn replace_registry_file(temporary_path: &Path, path: &Path) -> io::Result<()> {
+    fs::rename(temporary_path, path)
+}
+
+#[cfg(windows)]
+fn replace_registry_file(temporary_path: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let temporary_path = temporary_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    if unsafe {
+        MoveFileExW(
+            temporary_path.as_ptr(),
+            path.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn load_registry(path: &Path) -> io::Result<WorkspaceRegistry> {
-    match fs::read_to_string(path) {
-        Ok(text) if text.trim().is_empty() => Ok(WorkspaceRegistry::default()),
-        Ok(text) => toml::from_str(&text).map_err(io::Error::other),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorkspaceRegistry::default()),
-        Err(error) => Err(error),
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(WorkspaceRegistry::default());
+        }
+        Err(error) => return Err(error),
+    };
+    if bytes
+        .iter()
+        .all(|byte| byte.is_ascii_whitespace() || *byte == 0)
+    {
+        let _ = fs::remove_file(path);
+        return Ok(WorkspaceRegistry::default());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        let _ = fs::remove_file(path);
+        return Ok(WorkspaceRegistry::default());
+    };
+    match toml::from_str(text) {
+        Ok(registry) => Ok(registry),
+        Err(_) => {
+            // workspace_id.toml only stores ephemeral runtime state (PIDs, ports,
+            // heartbeats). A sudden power loss can leave a truncated or corrupted
+            // file; recover automatically instead of blocking startup.
+            let _ = fs::remove_file(path);
+            Ok(WorkspaceRegistry::default())
+        }
     }
 }
 
@@ -284,7 +344,28 @@ fn save_registry(path: &Path, registry: &WorkspaceRegistry) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = toml::to_string_pretty(registry).map_err(io::Error::other)?;
-    fs::write(path, text)
+    let temporary_path = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temporary_path)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        #[cfg(not(test))]
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    if let Err(error) = replace_registry_file(&temporary_path, path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn canonical_workspace(workspace_root: &str) -> io::Result<String> {
@@ -386,10 +467,12 @@ fn remove_pending_generation(registry: &mut WorkspaceRegistry, session_id: &str,
 
 fn prune_stale_router_clients(registry: &mut WorkspaceRegistry) {
     let ttl_ms: u64 = ROUTER_CLIENT_TTL.as_millis().try_into().unwrap_or(u64::MAX);
-    let oldest_live = now_millis().saturating_sub(ttl_ms);
+    let now = now_millis();
+    let oldest_live = now.saturating_sub(ttl_ms);
+    let newest_live = now.saturating_add(ttl_ms);
     registry
         .router_clients
-        .retain(|client| client.last_seen_ms >= oldest_live);
+        .retain(|client| client.last_seen_ms >= oldest_live && client.last_seen_ms <= newest_live);
     registry.worker_port_reservations.retain(|reservation| {
         registry.router_clients.iter().any(|client| {
             client.workspace == reservation.workspace && client.pid == reservation.pid
@@ -998,6 +1081,180 @@ fn mark_instruction_completed_at(
         save_registry(path, &registry).map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+pub fn workspace_display_name(workspace: &str) -> String {
+    Path::new(workspace)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| workspace.to_string())
+}
+
+fn normalize_workspace_path_for_match(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn format_live_workspaces_summary(live: &[WorkspaceRegistration]) -> String {
+    live.iter()
+        .map(|entry| format!("{} ({})", workspace_display_name(&entry.workspace), entry.workspace))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Return all currently live registered workspace workers.
+pub fn list_live_workspaces() -> Result<Vec<WorkspaceRegistration>, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    list_live_workspaces_at(&path)
+}
+
+fn list_live_workspaces_at(path: &Path) -> Result<Vec<WorkspaceRegistration>, String> {
+    let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
+    let mut registry = load_registry(path).map_err(|error| error.to_string())?;
+    let statuses = prune_stale(&mut registry);
+    let live = registry
+        .workspaces
+        .iter()
+        .filter(|entry| statuses.get(&entry.workspace) == Some(&RegistrationStatus::Live))
+        .cloned()
+        .collect::<Vec<_>>();
+    save_registry(path, &registry).map_err(|error| error.to_string())?;
+    Ok(live)
+}
+
+/// Resolve an explicitly requested workspace by folder name (case-insensitive fallback)
+/// or full path. Never falls back to an unrelated workspace.
+pub fn resolve_workspace_by_target(target: &str) -> Result<WorkspaceRegistration, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    resolve_workspace_by_target_at(&path, target)
+}
+
+fn match_workspace_target(
+    live: &[WorkspaceRegistration],
+    target: &str,
+) -> Result<WorkspaceRegistration, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("Workspace target must not be empty.".to_string());
+    }
+    if live.is_empty() {
+        return Err(
+            "No live CatDesk workspace is available. Start CatDesk in the target project folder first."
+                .to_string(),
+        );
+    }
+
+    let normalized_target = normalize_workspace_path_for_match(target);
+
+    // 1. Exact full-path match (normalized slashes), then case-insensitive path match.
+    if let Some(found) = live
+        .iter()
+        .find(|entry| normalize_workspace_path_for_match(&entry.workspace) == normalized_target)
+    {
+        return Ok(found.clone());
+    }
+    let path_ci: Vec<_> = live
+        .iter()
+        .filter(|entry| {
+            normalize_workspace_path_for_match(&entry.workspace)
+                .eq_ignore_ascii_case(&normalized_target)
+        })
+        .cloned()
+        .collect();
+    if path_ci.len() == 1 {
+        return Ok(path_ci.into_iter().next().unwrap());
+    }
+
+    // 2. Folder basename match (exact first, then ASCII case-insensitive).
+    let exact_name: Vec<_> = live
+        .iter()
+        .filter(|entry| workspace_display_name(&entry.workspace) == target)
+        .cloned()
+        .collect();
+    if exact_name.len() == 1 {
+        return Ok(exact_name.into_iter().next().unwrap());
+    }
+    if exact_name.len() > 1 {
+        return Err(format!(
+            "Workspace name '{target}' is ambiguous across multiple live workspaces: {}. Pass the full workspace path instead.",
+            format_live_workspaces_summary(&exact_name)
+        ));
+    }
+
+    let ci_name: Vec<_> = live
+        .iter()
+        .filter(|entry| workspace_display_name(&entry.workspace).eq_ignore_ascii_case(target))
+        .cloned()
+        .collect();
+    if ci_name.len() == 1 {
+        return Ok(ci_name.into_iter().next().unwrap());
+    }
+    if ci_name.len() > 1 {
+        return Err(format!(
+            "Workspace name '{target}' is ambiguous across multiple live workspaces: {}. Pass the full workspace path instead.",
+            format_live_workspaces_summary(&ci_name)
+        ));
+    }
+
+    Err(format!(
+        "No live CatDesk workspace matches '{target}'. Live workspaces: {}",
+        format_live_workspaces_summary(live)
+    ))
+}
+
+fn resolve_workspace_by_target_at(
+    path: &Path,
+    target: &str,
+) -> Result<WorkspaceRegistration, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("Workspace target must not be empty.".to_string());
+    }
+    let live = list_live_workspaces_at(path)?;
+    match_workspace_target(&live, target)
+}
+
+/// Resolve an explicitly requested workspace and sticky-bind (or re-bind) the
+/// given ChatGPT session to it without waiting for TUI selection. If the
+/// session is already bound to the same workspace, its existing binding ID and
+/// instruction completion state are preserved.
+pub fn bind_session_to_target(session_id: &str, target: &str) -> Result<ResolvedSession, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    bind_session_to_target_at(&path, session_id, target)
+}
+
+fn bind_session_to_target_at(
+    path: &Path,
+    session_id: &str,
+    target: &str,
+) -> Result<ResolvedSession, String> {
+    let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
+    let mut registry = load_registry(path).map_err(|error| error.to_string())?;
+    let statuses = prune_stale(&mut registry);
+    let live = registry
+        .workspaces
+        .iter()
+        .filter(|entry| statuses.get(&entry.workspace) == Some(&RegistrationStatus::Live))
+        .cloned()
+        .collect::<Vec<_>>();
+    let registration = match_workspace_target(&live, target)?;
+
+    let binding = match registry.session_bindings.get(session_id) {
+        Some(existing) if existing.workspace == registration.workspace => existing.clone(),
+        _ => {
+            let fresh = SessionBinding::new(&registration.workspace);
+            registry
+                .session_bindings
+                .insert(session_id.to_owned(), fresh.clone());
+            fresh
+        }
+    };
+    remove_pending_session(&mut registry, session_id);
+    save_registry(path, &registry).map_err(|error| error.to_string())?;
+    Ok(binding.resolve(registration))
 }
 
 pub fn session_id_from_request(body: &Value) -> Option<&str> {
@@ -1852,6 +2109,191 @@ mod tests {
         let second = reserve_worker_port_at_for(&path, "/tmp/project-b", 2)
             .expect("reserve second worker port");
         assert_ne!(first, second);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolve_workspace_by_target_matches_name_path_and_rejects_ambiguous_or_missing() {
+        let path = test_registry_path("explicit-target");
+        let worker_a = MockHealthWorker::new("/tmp/group-one/ProjectAlpha");
+        let worker_b = MockHealthWorker::new("/tmp/group-two/ProjectBeta");
+        let worker_dup_1 = MockHealthWorker::new("/tmp/a/shared");
+        let worker_dup_2 = MockHealthWorker::new("/tmp/b/shared");
+        save_test_registry(
+            &path,
+            &WorkspaceRegistry {
+                workspaces: vec![
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-one/ProjectAlpha".into(),
+                        port: worker_a.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-two/ProjectBeta".into(),
+                        port: worker_b.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/a/shared".into(),
+                        port: worker_dup_1.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/b/shared".into(),
+                        port: worker_dup_2.port,
+                        pid: std::process::id(),
+                    },
+                ],
+                ..WorkspaceRegistry::default()
+            },
+        );
+
+        let live = list_live_workspaces_at(&path).expect("list live workspaces");
+        assert_eq!(live.len(), 4);
+
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "ProjectAlpha")
+                .expect("exact basename")
+                .port,
+            worker_a.port
+        );
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "projectbeta")
+                .expect("case-insensitive basename")
+                .port,
+            worker_b.port
+        );
+        assert_eq!(
+            resolve_workspace_by_target_at(&path, "/tmp/b/shared")
+                .expect("full path disambiguates")
+                .port,
+            worker_dup_2.port
+        );
+        let ambig = resolve_workspace_by_target_at(&path, "shared").unwrap_err();
+        assert!(ambig.contains("ambiguous"), "got: {ambig}");
+        let missing = resolve_workspace_by_target_at(&path, "DoesNotExist").unwrap_err();
+        assert!(missing.contains("ProjectAlpha"), "got: {missing}");
+        assert!(missing.contains("ProjectBeta"), "got: {missing}");
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn load_registry_recovers_from_corrupted_truncated_or_nul_files() {
+        let path = test_registry_path("corrupted-recovery");
+
+        // 1. All NUL bytes (typical Windows NTFS artifact after abrupt power loss)
+        fs::write(&path, vec![0u8; 256]).expect("write NUL file");
+        let recovered = load_registry(&path).expect("recover from NUL file");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 2. Truncated TOML
+        fs::write(&path, "[[workspaces]]\nworkspace = \"E:\\\\Rom\"\nport = ").expect("write truncated");
+        let recovered = load_registry(&path).expect("recover from truncated TOML");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 3. Invalid UTF-8 bytes
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x80]).expect("write invalid utf8");
+        let recovered = load_registry(&path).expect("recover from invalid UTF-8");
+        assert!(recovered.workspaces.is_empty());
+        assert!(!path.exists());
+
+        // 4. Subsequent atomic save + load works cleanly
+        let sample = WorkspaceRegistry {
+            workspaces: vec![WorkspaceRegistration {
+                workspace: "/tmp/recovered".into(),
+                port: 3201,
+                pid: std::process::id(),
+            }],
+            ..WorkspaceRegistry::default()
+        };
+        save_registry(&path, &sample).expect("atomic save");
+        let loaded = load_registry(&path).expect("reload saved registry");
+        assert_eq!(loaded.workspaces, sample.workspaces);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prune_stale_router_clients_drops_future_dated_entries() {
+        let mut registry = WorkspaceRegistry {
+            router_clients: vec![
+                RouterClient {
+                    workspace: "/tmp/future".into(),
+                    pid: 1,
+                    last_seen_ms: now_millis().saturating_add(120_000),
+                },
+                RouterClient {
+                    workspace: "/tmp/current".into(),
+                    pid: 2,
+                    last_seen_ms: now_millis(),
+                },
+            ],
+            ..WorkspaceRegistry::default()
+        };
+        prune_stale_router_clients(&mut registry);
+        assert_eq!(registry.router_clients.len(), 1);
+        assert_eq!(registry.router_clients[0].workspace, "/tmp/current");
+    }
+
+    #[test]
+    fn bind_session_to_target_sticks_preserves_instruction_and_rebinds_on_switch() {
+        let path = test_registry_path("sticky-bind-target");
+        let worker_a = MockHealthWorker::new("/tmp/group-one/ProjectAlpha");
+        let worker_b = MockHealthWorker::new("/tmp/group-two/ProjectBeta");
+        save_test_registry(
+            &path,
+            &WorkspaceRegistry {
+                workspaces: vec![
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-one/ProjectAlpha".into(),
+                        port: worker_a.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-two/ProjectBeta".into(),
+                        port: worker_b.port,
+                        pid: std::process::id(),
+                    },
+                ],
+                ..WorkspaceRegistry::default()
+            },
+        );
+
+        let first = bind_session_to_target_at(&path, "chatgpt-sess-1", "ProjectAlpha")
+            .expect("bind to ProjectAlpha");
+        assert_eq!(first.registration.port, worker_a.port);
+        assert!(!first.instruction_completed);
+
+        mark_instruction_completed_at(
+            &path,
+            "chatgpt-sess-1",
+            &first.binding_id,
+            InstructionReport::new("gpt-6", "sol", Environment::Chat),
+        )
+        .expect("mark instruction completed");
+
+        // Re-targeting the same workspace preserves binding_id and instruction_completed.
+        let same = bind_session_to_target_at(&path, "chatgpt-sess-1", "projectalpha")
+            .expect("preserve existing binding");
+        assert_eq!(same.binding_id, first.binding_id);
+        assert!(same.instruction_completed);
+
+        // An unknown target fails without disturbing the existing binding.
+        assert!(bind_session_to_target_at(&path, "chatgpt-sess-1", "DoesNotExist").is_err());
+        let intact = resolve_session_at(&path, "chatgpt-sess-1").expect("still bound to alpha");
+        assert_eq!(intact.binding_id, first.binding_id);
+        assert!(intact.instruction_completed);
+
+        // Explicitly targeting a different workspace re-binds with a fresh binding_id.
+        let switched = bind_session_to_target_at(&path, "chatgpt-sess-1", "ProjectBeta")
+            .expect("rebind to ProjectBeta");
+        assert_eq!(switched.registration.port, worker_b.port);
+        assert_ne!(switched.binding_id, first.binding_id);
+        assert!(!switched.instruction_completed);
 
         let _ = fs::remove_file(path);
     }

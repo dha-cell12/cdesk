@@ -71,7 +71,7 @@ impl FlowBootstrapProgress {
     }
 }
 
-const APP_CONFIG_DIR_NAME: &str = ".catdesk";
+pub(crate) const APP_CONFIG_DIR_NAME: &str = ".catgem";
 const APP_CONFIG_FILE_NAME: &str = "config.toml";
 /// Bump only when an existing ChatGPT connector must be removed and added again.
 pub const CURRENT_CHATGPT_CONNECTOR_REVISION: u32 = 6;

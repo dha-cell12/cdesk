@@ -1,12 +1,16 @@
 use std::collections::{HashMap, hash_map::DefaultHasher};
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use ignore::WalkBuilder;
 
 use super::ignore::{has_project_ignore_file, is_default_ignored_path, is_vcs_admin_path};
 use super::{ChangeTarget, MAX_FILE_CAPTURE_BYTES, MAX_WATCHED_ENTRIES};
+
+const MAX_SNAPSHOT_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WorkspaceSnapshot {
@@ -228,6 +232,42 @@ fn capture_entry(path: &Path) -> Option<FileSnapshot> {
     }
     if !file_type.is_file() {
         return None;
+    }
+
+    let file_len = metadata.len();
+    if file_len > MAX_SNAPSHOT_READ_BYTES {
+        let mut preview = Vec::with_capacity(MAX_FILE_CAPTURE_BYTES);
+        File::open(path)
+            .ok()?
+            .take(MAX_FILE_CAPTURE_BYTES as u64)
+            .read_to_end(&mut preview)
+            .ok()?;
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = DefaultHasher::new();
+        file_len.hash(&mut hasher);
+        modified_nanos.hash(&mut hasher);
+        preview.hash(&mut hasher);
+        let digest = hasher.finish();
+        let is_binary = preview.iter().any(|byte| *byte == 0);
+        let text = if is_binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&preview).into_owned()
+        };
+        return Some(FileSnapshot {
+            digest,
+            size_bytes: usize::try_from(file_len).unwrap_or(usize::MAX),
+            is_binary,
+            is_directory: false,
+            is_symlink: false,
+            text,
+            text_truncated: true,
+        });
     }
 
     let data = fs::read(path).ok()?;

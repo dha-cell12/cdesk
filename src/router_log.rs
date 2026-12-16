@@ -10,7 +10,7 @@ const LOCK_RETRIES: usize = 100;
 const TRUNCATED: &str = " [truncated]";
 
 pub(crate) fn append(event: &str, detail: &str) -> io::Result<()> {
-    let directory = state::user_home_dir()?.join(".catdesk").join("logs");
+    let directory = state::user_home_dir()?.join(state::APP_CONFIG_DIR_NAME).join("logs");
     let line = format_entry(state::local_now(), event, detail)?;
     append_entry(&directory, line.as_bytes(), MAX_LOG_BYTES)
 }

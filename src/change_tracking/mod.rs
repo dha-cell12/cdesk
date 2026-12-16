@@ -334,4 +334,28 @@ mod tests {
         assert!(session.changes().is_empty());
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn large_binary_file_snapshot_skips_full_read_and_detects_change() {
+        let root = workspace("large-binary");
+        let path = root.join("rom.img");
+        let mut payload = vec![0u8; 2 * 1024 * 1024 + 64];
+        payload[0] = 0xAA;
+        fs::write(&path, &payload).expect("write large binary");
+
+        let session = ChangeSession::begin(
+            &root,
+            ChangeScope::single(ChangeTarget::discovered(root.clone(), true)),
+        );
+        assert!(session.changes().is_empty());
+
+        payload.push(0xBB);
+        fs::write(&path, &payload).expect("modify large binary");
+        let changes = session.changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "rom.img");
+        assert!(changes[0].diff.contains("Binary file changed"));
+
+        let _ = fs::remove_dir_all(root);
+    }
 }

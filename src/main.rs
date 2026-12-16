@@ -692,7 +692,7 @@ fn export_logs_to_dir(
 }
 
 fn export_logs(logs: &[LogEntry]) -> std::io::Result<std::path::PathBuf> {
-    export_logs_to_dir(logs, &user_home_dir()?.join(".catdesk").join("logs"))
+    export_logs_to_dir(logs, &user_home_dir()?.join(state::APP_CONFIG_DIR_NAME).join("logs"))
 }
 
 fn mcp_url_reveal_bar_segments(remaining: Duration) -> (String, String) {
@@ -2386,7 +2386,7 @@ async fn run_app(
         TunnelProvider::Cloudflare => {
             if std::env::var("PORT").is_ok_and(|value| value.parse::<u16>().is_ok()) {
                 return Err(std::io::Error::other(
-                    "Cloudflare Tunnel uses the shared Router on port 3200; start CatDesk without PORT",
+                    "Cloudflare Tunnel uses the shared Router on port 4200; start CatDesk without PORT",
                 ).into());
             }
         }
@@ -3209,9 +3209,9 @@ async fn run_ngrok_auth_setup(
                             Err(e) => {
                                 error_message =
                                     Some(if current_ui_language.is_traditional_chinese() {
-                                        format!("無法儲存 ~/.catdesk/config.toml：{e}")
+                                        format!("無法儲存 ~/.catgem/config.toml：{e}")
                                     } else {
-                                        format!("Failed to save ~/.catdesk/config.toml: {e}")
+                                        format!("Failed to save ~/.catgem/config.toml: {e}")
                                     });
                             }
                         }
@@ -3366,9 +3366,9 @@ async fn run_ngrok_domain_setup(
                             Err(e) => {
                                 error_message =
                                     Some(if current_ui_language.is_traditional_chinese() {
-                                        format!("無法儲存 ~/.catdesk/config.toml：{e}")
+                                        format!("無法儲存 ~/.catgem/config.toml：{e}")
                                     } else {
-                                        format!("Failed to save ~/.catdesk/config.toml: {e}")
+                                        format!("Failed to save ~/.catgem/config.toml: {e}")
                                     });
                             }
                         }
@@ -4144,7 +4144,7 @@ mod tests {
                             for detail in [
                                 language.text("Click the name of the tunnel", "點剛建立的 Tunnel 名稱"),
                                 "Routes", "Published application", "Subdomain", "Domain",
-                                "Path", "http://127.0.0.1:3200", "Add route",
+                                "Path", "http://127.0.0.1:4200", "Add route",
                                 language.text("No trailing /", "網址末尾不加 /"),
                             ] {
                                 assert!(route_screens.contains(detail), "{detail}:\n{route_screens}");
@@ -6839,7 +6839,7 @@ fn draw_cloudflare_setup_prompt(
                 "Domain 選你的網域，Path 留空。",
             )),
             Line::styled(
-                "Service URL: http://127.0.0.1:3200",
+                "Service URL: http://127.0.0.1:4200",
                 Style::default().fg(palette.secondary_fg),
             ),
             Line::from(language.text(
