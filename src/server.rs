@@ -4209,10 +4209,20 @@ mod tests {
             .iter()
             .find(|tool| tool["name"] == "catdesk_instruction")
             .expect("router catalog includes catdesk_instruction");
-        assert_eq!(
-            instruction["inputSchema"],
-            instruction_model::input_schema()
-        );
+       let mut expected_schema = instruction_model::input_schema();
+        if let Some(props) = expected_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "workspace".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Optional target workspace folder name (e.g. 'ProjectA') or full path when multiple CatDesk workspaces are open simultaneously. Call list_workspaces to see live workspaces."
+                }),
+            );
+        }
+        assert_eq!(instruction["inputSchema"], expected_schema);
 
         // tools/list with a session must return the same connector-wide tools
         // without eagerly assigning the session to either workspace.
