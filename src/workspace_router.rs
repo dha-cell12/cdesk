@@ -1132,15 +1132,14 @@ pub fn resolve_workspace_by_target(target: &str) -> Result<WorkspaceRegistration
     resolve_workspace_by_target_at(&path, target)
 }
 
-fn resolve_workspace_by_target_at(
-    path: &Path,
+fn match_workspace_target(
+    live: &[WorkspaceRegistration],
     target: &str,
 ) -> Result<WorkspaceRegistration, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("Workspace target must not be empty.".to_string());
     }
-    let live = list_live_workspaces_at(path)?;
     if live.is_empty() {
         return Err(
             "No live CatDesk workspace is available. Start CatDesk in the target project folder first."
@@ -1202,8 +1201,60 @@ fn resolve_workspace_by_target_at(
 
     Err(format!(
         "No live CatDesk workspace matches '{target}'. Live workspaces: {}",
-        format_live_workspaces_summary(&live)
+        format_live_workspaces_summary(live)
     ))
+}
+
+fn resolve_workspace_by_target_at(
+    path: &Path,
+    target: &str,
+) -> Result<WorkspaceRegistration, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("Workspace target must not be empty.".to_string());
+    }
+    let live = list_live_workspaces_at(path)?;
+    match_workspace_target(&live, target)
+}
+
+/// Resolve an explicitly requested workspace and sticky-bind (or re-bind) the
+/// given ChatGPT session to it without waiting for TUI selection. If the
+/// session is already bound to the same workspace, its existing binding ID and
+/// instruction completion state are preserved.
+pub fn bind_session_to_target(session_id: &str, target: &str) -> Result<ResolvedSession, String> {
+    let path = registry_path().map_err(|error| error.to_string())?;
+    bind_session_to_target_at(&path, session_id, target)
+}
+
+fn bind_session_to_target_at(
+    path: &Path,
+    session_id: &str,
+    target: &str,
+) -> Result<ResolvedSession, String> {
+    let _lock = acquire_registry_lock(path).map_err(|error| error.to_string())?;
+    let mut registry = load_registry(path).map_err(|error| error.to_string())?;
+    let statuses = prune_stale(&mut registry);
+    let live = registry
+        .workspaces
+        .iter()
+        .filter(|entry| statuses.get(&entry.workspace) == Some(&RegistrationStatus::Live))
+        .cloned()
+        .collect::<Vec<_>>();
+    let registration = match_workspace_target(&live, target)?;
+
+    let binding = match registry.session_bindings.get(session_id) {
+        Some(existing) if existing.workspace == registration.workspace => existing.clone(),
+        _ => {
+            let fresh = SessionBinding::new(&registration.workspace);
+            registry
+                .session_bindings
+                .insert(session_id.to_owned(), fresh.clone());
+            fresh
+        }
+    };
+    remove_pending_session(&mut registry, session_id);
+    save_registry(path, &registry).map_err(|error| error.to_string())?;
+    Ok(binding.resolve(registration))
 }
 
 pub fn session_id_from_request(body: &Value) -> Option<&str> {
@@ -2186,5 +2237,64 @@ mod tests {
         prune_stale_router_clients(&mut registry);
         assert_eq!(registry.router_clients.len(), 1);
         assert_eq!(registry.router_clients[0].workspace, "/tmp/current");
+    }
+
+    #[test]
+    fn bind_session_to_target_sticks_preserves_instruction_and_rebinds_on_switch() {
+        let path = test_registry_path("sticky-bind-target");
+        let worker_a = MockHealthWorker::new("/tmp/group-one/ProjectAlpha");
+        let worker_b = MockHealthWorker::new("/tmp/group-two/ProjectBeta");
+        save_test_registry(
+            &path,
+            &WorkspaceRegistry {
+                workspaces: vec![
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-one/ProjectAlpha".into(),
+                        port: worker_a.port,
+                        pid: std::process::id(),
+                    },
+                    WorkspaceRegistration {
+                        workspace: "/tmp/group-two/ProjectBeta".into(),
+                        port: worker_b.port,
+                        pid: std::process::id(),
+                    },
+                ],
+                ..WorkspaceRegistry::default()
+            },
+        );
+
+        let first = bind_session_to_target_at(&path, "chatgpt-sess-1", "ProjectAlpha")
+            .expect("bind to ProjectAlpha");
+        assert_eq!(first.registration.port, worker_a.port);
+        assert!(!first.instruction_completed);
+
+        mark_instruction_completed_at(
+            &path,
+            "chatgpt-sess-1",
+            &first.binding_id,
+            InstructionReport::new("gpt-6", "sol", Environment::Chat),
+        )
+        .expect("mark instruction completed");
+
+        // Re-targeting the same workspace preserves binding_id and instruction_completed.
+        let same = bind_session_to_target_at(&path, "chatgpt-sess-1", "projectalpha")
+            .expect("preserve existing binding");
+        assert_eq!(same.binding_id, first.binding_id);
+        assert!(same.instruction_completed);
+
+        // An unknown target fails without disturbing the existing binding.
+        assert!(bind_session_to_target_at(&path, "chatgpt-sess-1", "DoesNotExist").is_err());
+        let intact = resolve_session_at(&path, "chatgpt-sess-1").expect("still bound to alpha");
+        assert_eq!(intact.binding_id, first.binding_id);
+        assert!(intact.instruction_completed);
+
+        // Explicitly targeting a different workspace re-binds with a fresh binding_id.
+        let switched = bind_session_to_target_at(&path, "chatgpt-sess-1", "ProjectBeta")
+            .expect("rebind to ProjectBeta");
+        assert_eq!(switched.registration.port, worker_b.port);
+        assert_ne!(switched.binding_id, first.binding_id);
+        assert!(!switched.instruction_completed);
+
+        let _ = fs::remove_file(path);
     }
 }

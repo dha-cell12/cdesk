@@ -592,15 +592,14 @@ fn standard_session_id<'a>(body: &'a Value, headers: &'a HeaderMap) -> &'a str {
 /// a cleaned JSON body without the `workspace` argument so downstream workers
 /// only see their own tool schema fields.
 fn extract_and_strip_workspace_arg(body: &Value) -> (Option<String>, Option<Bytes>) {
-    let target = body
-        .pointer("/params/arguments/workspace")
+    let Some(raw_workspace) = body.pointer("/params/arguments/workspace") else {
+        return (None, None);
+    };
+    let target = raw_workspace
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let Some(target) = target else {
-        return (None, None);
-    };
     let mut cleaned = body.clone();
     if let Some(args) = cleaned
         .pointer_mut("/params/arguments")
@@ -609,7 +608,7 @@ fn extract_and_strip_workspace_arg(body: &Value) -> (Option<String>, Option<Byte
         args.remove("workspace");
     }
     let cleaned_bytes = serde_json::to_vec(&cleaned).ok().map(Bytes::from);
-    (Some(target), cleaned_bytes)
+    (target, cleaned_bytes)
 }
 
 fn validate_modern_request(body: &Value, headers: &HeaderMap) -> Result<(), Response<Body>> {
@@ -4947,6 +4946,211 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_router_sticky_binds_chatgpt_session_via_explicit_workspace_and_instruction() {
+        let _routing_guard = WORKSPACE_ROUTING_TEST_MUTEX.lock().await;
+        mcp::seed_router_devtools_tools_for_tests();
+        let root = unique_temp_path("catdesk-chatgpt-project-ws");
+        let ws_alpha = root.join("ProjectAlpha");
+        let ws_beta = root.join("ProjectBeta");
+        let config_root = root.join("config");
+        std::fs::create_dir_all(&ws_alpha).unwrap();
+        std::fs::create_dir_all(&ws_beta).unwrap();
+        std::fs::create_dir_all(&config_root).unwrap();
+        std::fs::write(ws_alpha.join("whoami.txt"), "ALPHA_WORKSPACE\n").unwrap();
+        std::fs::write(ws_beta.join("whoami.txt"), "BETA_WORKSPACE\n").unwrap();
+        std::fs::write(ws_alpha.join("AGENTS.md"), "# Alpha Project Rules\n").unwrap();
+        std::fs::write(ws_beta.join("AGENTS.md"), "# Beta Project Rules\n").unwrap();
+
+        let spawn_worker = |ws_path: PathBuf, cfg_name: &'static str| {
+            let cfg_path = config_root.join(cfg_name);
+            async move {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let mut app = AppState::new_for_test(
+                    port,
+                    ws_path.to_string_lossy().into_owned(),
+                    cfg_path,
+                )
+                .unwrap();
+                app.mcp_slug = "test".to_string();
+                app.mode = Mode::Computer;
+                app.tool_mode = ToolMode::MultiTools;
+                app.workspace_worker = true;
+                let (ui_tx, _ui_rx) = unbounded_channel();
+                let app_router = router(
+                    Arc::new(Mutex::new(app)),
+                    None,
+                    CommandJobManager::new(),
+                    "/test/mcp".to_string(),
+                    ui_tx,
+                );
+                let task = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app_router).await;
+                });
+                (port, task)
+            }
+        };
+
+        let (port_a, task_a) = spawn_worker(ws_alpha.clone(), "worker_a.toml").await;
+        let (port_b, task_b) = spawn_worker(ws_beta.clone(), "worker_b.toml").await;
+        tokio::task::yield_now().await;
+        workspace_router::register_workspace(&ws_alpha.to_string_lossy(), port_a).unwrap();
+        workspace_router::register_workspace(&ws_beta.to_string_lossy(), port_b).unwrap();
+
+        let mut router_app = AppState::new_for_test(
+            8787,
+            config_root.to_string_lossy().into_owned(),
+            config_root.join("router.toml"),
+        )
+        .unwrap();
+        router_app.mcp_slug = "test".to_string();
+        router_app.workspace_router = true;
+        let (router_ui_tx, _router_ui_rx) = unbounded_channel();
+        let router_state = ServerState {
+            app: Arc::new(Mutex::new(router_app)),
+            devtools: None,
+            command_jobs: CommandJobManager::new(),
+            ui_events: router_ui_tx,
+            instruction_gate: Arc::new(InstructionGate::new(false)),
+            workspace_action_secret: new_workspace_action_secret(),
+        };
+
+        let chatgpt_body = |session_id: &str, name: &str, arguments: Value| {
+            raw_mcp_request_body(
+                "tools/call",
+                json!({
+                    "name": name,
+                    "arguments": arguments,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": mcp::MODERN_MCP_PROTOCOL_VERSION,
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": {
+                            "name": "chatgpt-test",
+                            "version": "1.0.0"
+                        },
+                        "openai/session": session_id
+                    }
+                }),
+            )
+        };
+
+        // 1. ChatGPT Project calls catdesk_instruction with explicit workspace -> binds & completes instruction without TUI prompt
+        let instr_body = chatgpt_body(
+            "chatgpt-project-alpha",
+            "catdesk_instruction",
+            json!({
+                "model_id": "gpt-6",
+                "variant": "sol",
+                "environment": "chat",
+                "workspace": "ProjectAlpha"
+            }),
+        );
+        let instr_headers = modern_mcp_headers_for_body(&instr_body);
+        let instr_resp =
+            post_mcp_http(State(router_state.clone()), instr_headers, instr_body).await;
+        assert_eq!(instr_resp.status(), StatusCode::OK);
+        let instr_json: Value = serde_json::from_slice(
+            &to_bytes(instr_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            instr_json["result"]["structuredContent"]["success"].as_bool(),
+            Some(true),
+            "got: {instr_json}"
+        );
+        assert!(
+            instr_json
+                .pointer("/result/structuredContent/instructionText")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("Alpha Project Rules"),
+            "got: {instr_json}"
+        );
+        let bound_alpha = workspace_router::bound_session("chatgpt-project-alpha")
+            .unwrap()
+            .expect("session should be sticky-bound to ProjectAlpha");
+        assert_eq!(bound_alpha.registration.port, port_a);
+        assert!(bound_alpha.instruction_completed);
+
+        // 2. Subsequent ChatGPT tool call WITHOUT workspace stays sticky to ProjectAlpha (no TUI prompt, no instruction gate block)
+        let sticky_body = chatgpt_body(
+            "chatgpt-project-alpha",
+            "read",
+            json!({"paths": ["whoami.txt"]}),
+        );
+        let sticky_headers = modern_mcp_headers_for_body(&sticky_body);
+        let sticky_resp =
+            post_mcp_http(State(router_state.clone()), sticky_headers, sticky_body).await;
+        assert_eq!(sticky_resp.status(), StatusCode::OK);
+        let sticky_json: Value = serde_json::from_slice(
+            &to_bytes(sticky_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sticky_json["result"]["structuredContent"]["files"][0]["text"],
+            json!("ALPHA_WORKSPACE\n"),
+            "got: {sticky_json}"
+        );
+
+        // 3. Explicit workspace switch in the same ChatGPT session routes to ProjectBeta and re-binds
+        let switch_body = chatgpt_body(
+            "chatgpt-project-alpha",
+            "read",
+            json!({"paths": ["whoami.txt"], "workspace": "ProjectBeta"}),
+        );
+        let switch_headers = modern_mcp_headers_for_body(&switch_body);
+        let switch_resp =
+            post_mcp_http(State(router_state.clone()), switch_headers, switch_body).await;
+        assert_eq!(switch_resp.status(), StatusCode::OK);
+        let switch_json: Value = serde_json::from_slice(
+            &to_bytes(switch_resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            switch_json["result"]["structuredContent"]["files"][0]["text"],
+            json!("BETA_WORKSPACE\n"),
+            "got: {switch_json}"
+        );
+        let bound_beta = workspace_router::bound_session("chatgpt-project-alpha")
+            .unwrap()
+            .expect("session should be re-bound to ProjectBeta");
+        assert_eq!(bound_beta.registration.port, port_b);
+
+        // 4. URL-pinned `/<slug>/w/ProjectAlpha/mcp` also sticky-binds a ChatGPT session on catdesk_instruction
+        let scoped_body = chatgpt_body(
+            "chatgpt-url-pinned",
+            "catdesk_instruction",
+            json!({
+                "model_id": "gpt-6",
+                "variant": "sol",
+                "environment": "chat"
+            }),
+        );
+        let scoped_headers = modern_mcp_headers_for_body(&scoped_body);
+        let scoped_resp = post_scoped_mcp_http(
+            State(router_state),
+            Path("ProjectAlpha".to_string()),
+            scoped_headers,
+            scoped_body,
+        )
+        .await;
+        assert_eq!(scoped_resp.status(), StatusCode::OK);
+        let bound_scoped = workspace_router::bound_session("chatgpt-url-pinned")
+            .unwrap()
+            .expect("URL-scoped ChatGPT session should be bound");
+        assert_eq!(bound_scoped.registration.port, port_a);
+        assert!(bound_scoped.instruction_completed);
+
+        workspace_router::unregister_workspace(&ws_alpha.to_string_lossy(), port_a).unwrap();
+        workspace_router::unregister_workspace(&ws_beta.to_string_lossy(), port_b).unwrap();
+        task_a.abort();
+        task_b.abort();
+        let _ = task_a.await;
+        let _ = task_b.await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn modern_non_openai_worker_disables_widget_change_tracking() {
         let root = unique_temp_path("catdesk-modern-gemini-no-widget");
@@ -5160,19 +5364,34 @@ async fn route_workspace_tool_call(
         .or(arg_workspace);
     let forward_body_bytes = stripped_bytes.as_ref().unwrap_or(body_bytes);
 
+    let is_instruction = tool_name == "catdesk_instruction";
     let session_id = standard_session_id(body, headers);
     let (target, binding_id_opt, explicit_routed) = if let Some(target_name) = explicit_target {
         let target_owned = target_name.clone();
-        let resolved = match tokio::task::spawn_blocking(move || {
-            workspace_router::resolve_workspace_by_target(&target_owned)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => Err(format!("workspace routing task failed: {error}")),
+        let resolved = if has_openai_session {
+            let session_owned = session_id.to_string();
+            match tokio::task::spawn_blocking(move || {
+                workspace_router::bind_session_to_target(&session_owned, &target_owned)
+            })
+            .await
+            {
+                Ok(Ok(bound)) => Ok((bound.registration, Some(bound.binding_id))),
+                Ok(Err(message)) => Err(message),
+                Err(error) => Err(format!("workspace routing task failed: {error}")),
+            }
+        } else {
+            match tokio::task::spawn_blocking(move || {
+                workspace_router::resolve_workspace_by_target(&target_owned)
+            })
+            .await
+            {
+                Ok(Ok(registration)) => Ok((registration, None)),
+                Ok(Err(message)) => Err(message),
+                Err(error) => Err(format!("workspace routing task failed: {error}")),
+            }
         };
         match resolved {
-            Ok(registration) => (registration, None, true),
+            Ok((registration, binding_id)) => (registration, binding_id, true),
             Err(message) => {
                 let req: JsonRpcRequest = match serde_json::from_value(body.clone()) {
                     Ok(req) => req,
@@ -5215,7 +5434,6 @@ async fn route_workspace_tool_call(
                 ));
             }
         };
-        let is_instruction = tool_name == "catdesk_instruction";
         if protocol_mode == McpProtocolMode::Modern
             && has_openai_session
             && !is_instruction
@@ -5252,7 +5470,6 @@ async fn route_workspace_tool_call(
         }
         (binding.registration, Some(binding.binding_id), false)
     };
-    let is_instruction = tool_name == "catdesk_instruction";
 
     if target.port == local_port {
         return Some(modern_jsonrpc_error_response(
@@ -5285,7 +5502,10 @@ async fn route_workspace_tool_call(
             request = request.header(name, value);
         }
     }
-    if protocol_mode == McpProtocolMode::Standard || !has_openai_session || explicit_routed {
+    if protocol_mode == McpProtocolMode::Standard
+        || !has_openai_session
+        || (explicit_routed && !is_instruction)
+    {
         request = request.header(INTERNAL_BYPASS_INSTRUCTION_GATE_HEADER, "1");
     }
 
@@ -5390,7 +5610,12 @@ async fn route_workspace_tool_call(
 
     {
         let mut app = s.app.lock().await;
-        let log_message = if explicit_routed {
+        let log_message = if explicit_routed && has_openai_session {
+            format!(
+                "Routed ChatGPT session {} to explicit workspace {} on local port {}",
+                session_id, target.workspace, target.port
+            )
+        } else if explicit_routed {
             format!(
                 "Routed explicit workspace call to {} on local port {}",
                 target.workspace, target.port

@@ -944,10 +944,7 @@ fn attach_workspace_routing_argument(tool: &mut Value) {
     let Some(tool_obj) = tool.as_object_mut() else {
         return;
     };
-    if matches!(
-        tool_obj.get("name").and_then(Value::as_str),
-        Some("list_workspaces" | "catdesk_instruction")
-    ) {
+    if tool_obj.get("name").and_then(Value::as_str) == Some("list_workspaces") {
         return;
     }
     let schema = tool_obj
@@ -4644,6 +4641,23 @@ mod tests {
             "catalog must not duplicate tool names"
         );
         assert!(tools.iter().all(|tool| tool.get("inputSchema").is_some()));
+        let instruction_tool = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("catdesk_instruction"))
+            .expect("catdesk_instruction in router catalog");
+        assert_eq!(
+            instruction_tool.pointer("/inputSchema/properties/workspace/type"),
+            Some(&json!("string"))
+        );
+        let list_ws_tool = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("list_workspaces"))
+            .expect("list_workspaces in router catalog");
+        assert!(
+            list_ws_tool
+                .pointer("/inputSchema/properties/workspace")
+                .is_none()
+        );
     }
 
     fn resources_list_request() -> JsonRpcRequest {

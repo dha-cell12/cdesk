@@ -207,8 +207,15 @@ pub(crate) fn parse(arguments: Option<&Value>) -> Result<Selection<'_>, &'static
         .get("environment")
         .and_then(Value::as_str)
         .ok_or("catdesk_instruction requires environment.")?;
-    if arguments.len() != 3 {
-        return Err("catdesk_instruction accepts only model_id, variant, and environment.");
+    let extra_workspace = arguments.get("workspace");
+    if let Some(workspace) = extra_workspace
+        && !workspace.is_string()
+    {
+        return Err("workspace must be a string.");
+    }
+    let expected_len = 3 + usize::from(extra_workspace.is_some());
+    if arguments.len() != expected_len {
+        return Err("catdesk_instruction accepts only model_id, variant, environment, and optional workspace.");
     }
     let environment = Environment::ALL
         .into_iter()
@@ -436,5 +443,43 @@ mod tests {
                 Err("environment must be chat, work, or dot.")
             );
         }
+    }
+
+    #[test]
+    fn optional_workspace_argument_is_accepted_and_validated() {
+        let valid = json!({
+            "model_id": "gpt-6",
+            "variant": "sol",
+            "environment": "chat",
+            "workspace": "ProjectAlpha"
+        });
+        assert_eq!(
+            parse(Some(&valid)),
+            Ok(Selection::Listed {
+                model_id: "gpt-6",
+                variant: "sol",
+                environment: Environment::Chat,
+            })
+        );
+
+        let non_string_workspace = json!({
+            "model_id": "gpt-6",
+            "variant": "sol",
+            "environment": "chat",
+            "workspace": 42
+        });
+        assert_eq!(
+            parse(Some(&non_string_workspace)),
+            Err("workspace must be a string.")
+        );
+
+        let extra_with_workspace = json!({
+            "model_id": "gpt-6",
+            "variant": "sol",
+            "environment": "chat",
+            "workspace": "ProjectAlpha",
+            "extra": true
+        });
+        assert!(parse(Some(&extra_with_workspace)).is_err());
     }
 }
